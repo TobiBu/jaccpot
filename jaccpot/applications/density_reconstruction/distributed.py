@@ -607,8 +607,16 @@ def make_distributed_forward_operator(
             raise ValueError(
                 f"unknown CrossCapacities field(s) {unknown}; known: {sorted(known)}"
             )
+        # Integers, except main's tuple-valued LET field (let_coarse_particles).
         cross_caps = CrossCapacities(
-            **{name: int(value) for name, value in caps.items()}
+            **{
+                name: (
+                    tuple(int(v) for v in value)
+                    if isinstance(value, (tuple, list))
+                    else int(value)
+                )
+                for name, value in caps.items()
+            }
         )
 
     mac = FUSED_DEFAULT_MAC if mac_type is None else str(mac_type)

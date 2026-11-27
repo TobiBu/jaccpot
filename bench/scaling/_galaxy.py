@@ -338,7 +338,9 @@ def card_load() -> Optional[dict[str, Any]]:
         "contended": bool or None}``; ``contended`` is ``None`` when
         ``nvidia-smi`` could not be read (then the card is not known to be free).
     """
-    if on_cpu():
+    # the devices' real platform: the gradient benches' CPU route patches
+    # jax.default_backend to report "gpu", which on_cpu() would believe
+    if jax.devices()[0].platform == "cpu":
         return None
     own = os.getpid()
     cmd = [

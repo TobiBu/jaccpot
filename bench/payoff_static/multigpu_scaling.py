@@ -237,12 +237,14 @@ def _parse_caps(text: str) -> Dict[str, int]:
     Parameters
     ----------
     text : str
-        Comma-separated ``name=value`` pairs, or empty.
+        Comma-separated ``name=value`` pairs, or empty. A tuple-valued
+        capacity is ``name=a:b``.
 
     Returns
     -------
     Dict[str, int]
-        Field name to integer value; empty when nothing was given.
+        Field name to integer (or tuple of integers); empty when nothing was
+        given.
 
     Raises
     ------
@@ -260,9 +262,12 @@ def _parse_caps(text: str) -> Dict[str, int]:
             raise ValueError(f"cap override {entry!r} is not name=value")
         name, _, value = entry.partition("=")
         try:
-            caps[name.strip()] = int(value)
+            # a tuple-valued capacity (main's LET exchange: let_coarse_particles)
+            # is written a:b, the form distributed_caps_probe prints
+            parts = [int(v) for v in value.split(":")]
         except ValueError as exc:
             raise ValueError(f"cap override {entry!r} has a non-integer value") from exc
+        caps[name.strip()] = parts[0] if len(parts) == 1 else tuple(parts)
     return caps
 
 

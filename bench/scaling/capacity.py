@@ -110,6 +110,16 @@ def _parse_args() -> argparse.Namespace:
         help="Card memory for the largest-N solve (default: memory_stats bytes_limit)",
     )
     p.add_argument("--fit-min-n", type=int, default=1_000_000)
+    p.add_argument(
+        "--merge-from",
+        nargs="+",
+        default=None,
+        help=(
+            "Measure nothing: merge these capacity JSONs (one N per process, as the "
+            "paper runs write them) and fit the largest N per card over all of them. "
+            "Refuses files from different devices or card sizes"
+        ),
+    )
     runmeta.add_common_args(p)
     p.set_defaults(dtype="float32")
     return p.parse_args()
@@ -175,8 +185,66 @@ def _largest_n(
     }
 
 
+def _merge(args: argparse.Namespace) -> int:
+    """Fit the largest N per card over per-process capacity files.
+
+    Each file's first row is first in its process, so its device peak is that
+    N's own; later rows (``peak_includes_earlier_rows``) stay out of the peak fit
+    as in a single run. A merge is bookkeeping, not a measurement: the records
+    are copied, never recomputed.
+    """
+    import glob
+
+    paths = sorted({p for pat in args.merge_from for p in glob.glob(pat)})
+    if not paths:
+        print(f"[capacity] --merge-from matched no file: {args.merge_from}")
+        return 2
+    payloads = [jsonio.read_result(p) for p in paths]
+    devices = {pl["config"].get("device") for pl in payloads}
+    cards = {pl["config"].get("card_bytes") for pl in payloads}
+    if len(devices) > 1 or len(cards) > 1:
+        print(f"[capacity] refusing to merge: devices {devices}, card bytes {cards}")
+        return 2
+    rows = [
+        dict(r, merged_from=p)
+        for p, pl in zip(paths, payloads)
+        for r in pl["data"]["records"]
+    ]
+    limit = args.card_bytes or next(iter(cards))
+    valid = [r for r in rows if r.get("valid")]
+    capacity = {
+        "step_program": _largest_n(
+            valid, "step_program_bytes", limit, int(args.fit_min_n)
+        ),
+        "device_peak": _largest_n(
+            [r for r in valid if not r.get("peak_includes_earlier_rows")],
+            "device_peak_bytes",
+            limit,
+            int(args.fit_min_n),
+        ),
+        "largest_measured_n": max((r["n"] for r in valid), default=None),
+    }
+    config = dict(payloads[0]["config"])
+    config.update(
+        n=sorted({int(r["n"]) for r in rows}),
+        fit_min_n=int(args.fit_min_n),
+        card_bytes=limit,
+        merged_from=paths,
+    )
+    out = jsonio.write_result(
+        args.json_out or DEFAULT_OUT,
+        config=config,
+        meta=runmeta.merged_meta([pl["meta"] for pl in payloads]),
+        data={"records": rows, "capacity": capacity},
+    )
+    print(f"merged {len(paths)} files -> {out}")
+    return 0
+
+
 def main() -> int:
     args = _parse_args()
+    if args.merge_from:
+        return _merge(args)
     if args.dtype != "float32":
         print("[capacity] preset='galaxy' is fp32 (D3); --dtype float64 is not this")
         return 2

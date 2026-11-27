@@ -186,7 +186,11 @@ def _caps_dict(caps: Any) -> Dict[str, int]:
     Dict[str, int]
         Every field that is set; ``None`` fields keep the class default.
     """
-    return {k: int(v) for k, v in vars(caps).items() if v is not None}
+    return {
+        k: (tuple(int(x) for x in v) if isinstance(v, (tuple, list)) else int(v))
+        for k, v in vars(caps).items()
+        if v is not None
+    }
 
 
 def _plan(operator: Any, positions: Any, *, headrooms: List[float]) -> Dict[str, Any]:
@@ -479,7 +483,10 @@ def main() -> int:
                     "N": n,
                     "num_devices": int(args.device_count),
                     "caps": plan["planned"],
-                    "cli": ",".join(f"{k}={v}" for k, v in plan["planned"].items()),
+                    "cli": ",".join(
+                        f"{k}={':'.join(map(str, v)) if isinstance(v, tuple) else v}"
+                        for k, v in plan["planned"].items()
+                    ),
                 }
             )
         except Exception as exc:
