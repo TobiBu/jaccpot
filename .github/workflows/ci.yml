@@ -187,6 +187,21 @@ jobs:
           - shard: integration-strict-scheme
             typecheck: "0"
             timeout: 25
+          # The runner's carried-scheme path (HH3b, 2026-11-21: the clusters'
+          # seam; a test-local scheme on the fused provider): chained runs, a
+          # restart as `.npz` and as an orbax checkpoint (the io extra), the retry
+          # loop, the refusals. Local: 7 passed at `-n 3` on a loaded 64-core host.
+          - shard: integration-strict-carried
+            typecheck: "0"
+            extras: "dev,io"
+            timeout: 25
+          # target_points (#302, multi-node plan HH, 2026-11-11): the field at
+          # points that are not sources on the CPU route, both MACs against a
+          # float64 direct sum (N = 1024 sources, 160 points). Local: 2.7 min at
+          # `-n auto` on a loaded 64-core host.
+          - shard: integration-strict-targets
+            typecheck: "0"
+            timeout: 25
           # The differentiable fused step and the rollout over it (S9, #490): every
           # Pallas kernel in interpret mode and reverse programs of the whole lane;
           # with them `integration-strict` was cancelled at its cap. Measured as
@@ -346,7 +361,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install git+https://github.com/TobiBu/yggdrax.git
-          pip install -e ".[dev]"
+          pip install -e ".[${{ matrix.extras || 'dev' }}]"
       - name: Suite with coverage
         # `-n 2`: the memory-limited runner OOMs with more float64-FMM workers
         # (overrides pyproject's `-n auto`); a shard whose single process needs
@@ -1232,6 +1247,57 @@ jobs:
             exit 1
           fi
 
+  # The LET exchange of the cross summaries against the all_gather exchange (M4,
+  # tests/distributed/test_mesh_let_exchange.py): the start force under both on the
+  # same decomposition, pair sets equal and accelerations bitwise. PATH-GATED.
+  test-distributed-segment-let:
+    name: test-distributed-segment-let
+    needs: changes
+    if: needs.changes.outputs.gated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      JAX_ENABLE_X64: "1"
+      JAX_PLATFORMS: cpu
+      XLA_FLAGS: --xla_force_host_platform_device_count=4
+      JACCPOT_TEST_JAX_CACHE_DIR: ${{ github.workspace }}/.jax_cache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Restore JAX compilation cache
+        uses: actions/cache@v4
+        with:
+          path: .jax_cache
+          key: jax-cache-segment-let-${{ runner.os }}--${{ hashFiles('jaccpot/**/*.py', 'tests/**/*.py') }}
+          restore-keys: |
+            jax-cache-segment-let-${{ runner.os }}--
+      - name: Install package + dev tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install git+https://github.com/TobiBu/yggdrax.git
+          pip install -e ".[dev]"
+      - name: LET exchange vs all_gather on forced devices (M4)
+        # `-n 1`: two cases (one per MAC), each two fused-lane compiles.
+        run: |
+          set -o pipefail
+          rc=0
+          mapfile -t selection < <(python .github/scripts/test_shards.py args distributed-segment-let)
+          pytest "${selection[@]}" -n 1 -rs --durations=10 \
+            | tee pytest-segment-let-tier.txt || rc=$?
+          if [ "$rc" != 0 ] && [ "$rc" != 5 ]; then exit "$rc"; fi
+      - name: Fail if the tier was skipped rather than run
+        run: |
+          if grep -qE "no tests ran|collected 0 items" pytest-segment-let-tier.txt \
+             || grep -qE "^SKIPPED.*needs >= 2 devices" pytest-segment-let-tier.txt; then
+            echo "::error::the LET exchange tier did not run on forced devices"
+            exit 1
+          fi
+
   # The multi-GPU mode as N localhost processes with one CPU device each
   # (`jax.distributed`, gloo; M2, tests/distributed/test_multiprocess_runtime.py)
   # against ONE process with N forced devices, bitwise. Every case spawns its own
@@ -1279,6 +1345,52 @@ jobs:
         run: |
           if grep -qE "no tests ran|collected 0 items" pytest-multiprocess-tier.txt; then
             echo "::error::the multi-process tier did not run"
+            exit 1
+          fi
+
+  # Sharded checkpoints and elastic restarts of the multi-GPU mode (M3,
+  # tests/distributed/test_checkpoint_*.py): orbax is the optional `io` extra, which
+  # only this job installs; four forced devices for the in-process cases, localhost
+  # processes (gloo) for the multi-process ones.
+  test-distributed-checkpoint:
+    name: test-distributed-checkpoint
+    needs: changes
+    if: needs.changes.outputs.gated == 'true'
+    runs-on: ubuntu-latest
+    # ~18 min of calls on a loaded 64-core host (the fused cross-mode case ~14 of
+    # them; its dehnen_error twin is manual)
+    timeout-minutes: 60
+    env:
+      JAX_ENABLE_X64: "1"
+      JAX_PLATFORMS: cpu
+      XLA_FLAGS: --xla_force_host_platform_device_count=4
+      JACCPOT_CHECKPOINT_TESTS_REQUIRE_ORBAX: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install package + dev tools + the io extra
+        run: |
+          python -m pip install --upgrade pip
+          pip install git+https://github.com/TobiBu/yggdrax.git
+          pip install -e ".[dev,io]"
+      - name: Checkpoint tier
+        # `-n 0`: the multi-process cases already run up to four processes.
+        run: |
+          set -o pipefail
+          rc=0
+          mapfile -t selection < <(python .github/scripts/test_shards.py args distributed-checkpoint)
+          pytest "${selection[@]}" -n 0 -rs --durations=15 \
+            | tee pytest-checkpoint-tier.txt || rc=$?
+          if [ "$rc" != 0 ] && [ "$rc" != 5 ]; then exit "$rc"; fi
+      - name: Fail if the tier was skipped rather than run
+        run: |
+          if grep -qE "no tests ran|collected 0 items" pytest-checkpoint-tier.txt; then
+            echo "::error::the checkpoint tier did not run"
             exit 1
           fi
 

@@ -117,6 +117,27 @@ entry m2g bash -c "srun ${MP[*]} $H0_PY bench/multiprocess_gate.py collectives -
   && JAX_COORDINATOR_PORT=$((PORT + 3)) srun ${MP[*]} $H0_PY bench/multiprocess_gate.py run --arm mp --n-per-gpu $((N / GPN)) \
   --repeats 1 --out $OUT/m2g/mp"
 entry a4 env CUDA_VISIBLE_DEVICES="$FIRST_CARD" bash -c "$(declare -f a4_entry); N=$N OUT=$OUT H0_PY=$H0_PY a4_entry"
+# HH2a: one target_points row and one back-reaction row (the galaxy at N, a cluster of N / 64 stars)
+entry hh bash -c "CUDA_VISIBLE_DEVICES=$FIRST_CARD $H0_PY bench/target_points_timing.py --n $N --m $((N / 64)) --mode targets \
+  --mac err --reps 1 --out $OUT/hh/targets.json && CUDA_VISIBLE_DEVICES=$FIRST_CARD $H0_PY bench/target_points_timing.py \
+  --n $N --m $((N / 64)) --mode back --reps 1 --out $OUT/hh/back.json"
+# HH3a: the K-cluster slow step through nornax's FusedClustersForce, galaxy N, 3 x N / 256
+entry hh3 env CUDA_VISIBLE_DEVICES="$FIRST_CARD" "$H0_PY" bench/hybrid_clusters_timing.py \
+  --n "$N" --k 3 --m "$((N / 256))" --mode slow --coupling fmm --reps 1 --out "$OUT/hh3/slow.json"
+# HH4a: the internal sum's share (fixed vs adaptive internal steps) through FusedClustersForce, one card; HH4c: the
+# clusters' runner on a mesh over the node's cards (one process; the CPU smoke forces that many host devices)
+HH4_X=()
+[ "${SMOKE:-}" = 1 ] && HH4_X=(--mac geo --leaf 16 --order 4 --cluster-leaf 16 --reserve 64)
+entry hh4a env CUDA_VISIBLE_DEVICES="$FIRST_CARD" "$H0_PY" bench/hybrid_clusters_runs.py share --n "$N" --k 2 --m 128 \
+  --reps 1 "${HH4_X[@]}" --out "$OUT/hh4a/share.json"
+HH4C_XLA=$XLA_FLAGS
+[ "${SMOKE:-}" = 1 ] && HH4C_XLA="$XLA_FLAGS --xla_force_host_platform_device_count=$GPN"
+entry hh4c env XLA_FLAGS="$HH4C_XLA" XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async "$H0_PY" bench/hybrid_clusters_runs.py mesh \
+  --arm mesh --cards "$GPN" --n "$N" --k 3 --m 128 --segments 2 --steps 2 "${HH4_X[@]}" --out "$OUT/hh4c/mesh.json"
+# M3: a sharded checkpoint written by the node's processes and restored elastically by one (orbax in the venv)
+entry m3 bash -c "JAX_COORDINATOR_PORT=$((PORT + 5)) srun ${MP[*]} $H0_PY bench/m3_checkpoint_io.py write --n $N --steps 1 --reps 1 \
+  --ckpt $OUT/m3/ck --out $OUT/m3/write && JAX_COORDINATOR_PORT=$((PORT + 6)) srun --ntasks=1 --gres=gpu:1 $H0_PY \
+  bench/m3_checkpoint_io.py restore --ckpt $OUT/m3/ck --steps 1 --reps 1 --out $OUT/m3/restore"
 if [ -s "$SGR_IC" ]; then
   if wanted escaper || wanted mesc; then
     "$H0_PY" "$H0_DIR/tiny_ic.py" "$SGR_IC" "$OUT/sgr_tiny.npz" "$N" > "$OUT/logs/tiny_ic.log" 2>&1 || true

@@ -82,6 +82,9 @@ _NORNAX_DISTRIBUTED = "tests/integration/test_mutual_distributed_nornax.py"
 _SEGMENT_CRITERION = "tests/distributed/test_mesh_segment_dehnen_error.py"
 _SEGMENT_MIGRATION = "tests/distributed/test_mesh_segment_migration_fused.py"
 _SEGMENT_MOMENTUM = "tests/distributed/test_mesh_cross_momentum.py"
+# the LET exchange against the all_gather exchange (M4), a job of its own: two
+# exchanges x two MACs of fused-lane compilation on forced devices
+_SEGMENT_LET = "tests/distributed/test_mesh_let_exchange.py"
 # the fused multi-GPU lane's reverse mode end to end (WP-G G4): three whole-lane
 # gradient cases (2 and 4 devices, the criterion), each ~10-25 min of interpret-mode
 # compilation on CPU, so a job of its own beside the seams' and plumbing's
@@ -138,11 +141,19 @@ _STRICT_ESC = "tests/integration/strict/test_escapers.py"
 # (built-in and scheme) at the production-runner operating point, kept out of
 # `integration-strict`, which is near its cap (12.4 min at `-n 2`, loaded host).
 _STRICT_SCHEME = "tests/integration/strict/test_runner_scheme.py"
+# the runner's carried-scheme path (HH3b): a scheme that owns its carry (nornax's
+# clusters); a shard of its own, with the io extra (its orbax restart)
+_STRICT_CARRIED = "tests/integration/strict/test_runner_carried.py"
 # The fused lane's CPU route (wave 3, FUP, 2026-11-06): the runner on
 # `RuntimePolicyConfig(cpu_fused_lane=True)` against the monkeypatched backend, both
 # MACs, N = 256 -- 6.0 min serial under typecheck on a loaded host. Beside the
 # scheme file (12.4 of its shard's 25 min).
 _STRICT_CPU_ROUTE = "tests/integration/strict/test_cpu_fused_route.py"
+# The field at points that are not sources (target_points, #302; multi-node plan
+# HH, 2026-11-11): the CPU route under both MACs against a float64 direct sum, the
+# sources' bits, recompiles, overflow. Its own shard: `integration-strict` is near
+# its cap and `integration-strict-scheme` holds 18.4 of its 25 min.
+_STRICT_TARGETS = "tests/integration/strict/test_target_points.py"
 # The differentiable fused step and the rollout over it (S9): every Pallas kernel in
 # interpret mode, and reverse programs of the whole lane (2-5 min of compilation
 # each on CPU). With them `integration-strict` was cancelled at its cap on #490
@@ -222,7 +233,10 @@ _STRICT_GRAD_RUNNER_OPT: tuple[str, ...] = (
 # (one device) they collected and skipped, so the repartition gate they pin (the
 # rollout's bitwise ownership invariance) ran nowhere. They run with the
 # forced-device tier instead; their four-device cases still skip there (two).
-_UNIT_MULTI_DEVICE: tuple[str, ...] = ("tests/unit/distributed/test_fused_rollout.py",)
+_UNIT_MULTI_DEVICE: tuple[str, ...] = (
+    "tests/unit/distributed/test_fused_rollout.py",
+    "tests/unit/distributed/test_work_balanced_splitters.py",
+)
 
 SHARDS: dict[str, list[str]] = {
     # test-full matrix
@@ -244,7 +258,9 @@ SHARDS: dict[str, list[str]] = {
                 *_STRICT_A2_FILES,
                 _STRICT_ESC,
                 _STRICT_SCHEME,
+                _STRICT_CARRIED,
                 _STRICT_CPU_ROUTE,
+                _STRICT_TARGETS,
                 *_STRICT_GRAD_FILES,
                 _STRICT_GRAD_ROLLOUT,
                 _STRICT_GRAD_RUNNER,
@@ -258,6 +274,8 @@ SHARDS: dict[str, list[str]] = {
     "integration-strict-a2": list(_STRICT_A2_FILES),
     "integration-strict-esc": [_STRICT_ESC],
     "integration-strict-scheme": [_STRICT_SCHEME, _STRICT_CPU_ROUTE],
+    "integration-strict-carried": [_STRICT_CARRIED],
+    "integration-strict-targets": [_STRICT_TARGETS],
     "integration-strict-grad": list(_STRICT_GRAD_FILES),
     "integration-strict-grad-rollout": [
         _STRICT_GRAD_ROLLOUT,
@@ -300,7 +318,8 @@ SHARDS: dict[str, list[str]] = {
         *_UNIT_MULTI_DEVICE,
         "-m",
         "not distributed_criterion and not distributed_segment"
-        " and not distributed_multiprocess and not distributed_grad",
+        " and not distributed_multiprocess and not distributed_grad"
+        " and not distributed_checkpoint",
     ],
     "distributed-criterion": ["tests/distributed", "-m", "distributed_criterion"],
     # the fused mesh lane's segment runner (S11): minutes of compile per case
@@ -311,6 +330,7 @@ SHARDS: dict[str, list[str]] = {
         f"--ignore={_SEGMENT_CRITERION}",
         f"--ignore={_SEGMENT_MIGRATION}",
         f"--ignore={_SEGMENT_MOMENTUM}",
+        f"--ignore={_SEGMENT_LET}",
         f"--ignore={_SEGMENT_ESCAPERS}",
         f"--ignore={_SEGMENT_SCHEME}",
         *(f"--ignore={path}" for path in _SEGMENT_RUNNER_FILES),
@@ -330,6 +350,7 @@ SHARDS: dict[str, list[str]] = {
     # the mesh's momentum across devices, total and cross part at round-off (M1):
     # ~4.6 min of calls on a loaded host; with it the segment job took 30 of its 40
     "distributed-segment-momentum": [_SEGMENT_MOMENTUM, "-m", "distributed_segment"],
+    "distributed-segment-let": [_SEGMENT_LET, "-m", "distributed_segment"],
     # reverse-mode gradients of the fused multi-GPU lane (WP-G): the cross seams'
     # oracles and the plumbing's bitwise forward, then the end-to-end gradient gates
     "distributed-grad": [
@@ -351,6 +372,9 @@ SHARDS: dict[str, list[str]] = {
         "-m",
         "distributed_multiprocess",
     ],
+    # sharded checkpoints and elastic restarts (M3): the only job that installs the
+    # `io` extra (orbax); forced devices and localhost processes
+    "distributed-checkpoint": ["tests/distributed", "-m", "distributed_checkpoint"],
 }
 
 # The two jobs that do not run on every pull request. Each costs minutes of
@@ -366,10 +390,12 @@ GATED_SHARDS: tuple[str, ...] = (
     "distributed-segment-scheme",
     "distributed-segment-runner",
     "distributed-segment-momentum",
+    "distributed-segment-let",
     "distributed-grad",
     "distributed-grad-gates",
     "distributed-segment-escapers",
     "distributed-multiprocess",
+    "distributed-checkpoint",
     "nornax-distributed",
 )
 GATED_PATHS: tuple[str, ...] = (
@@ -381,6 +407,8 @@ GATED_PATHS: tuple[str, ...] = (
     "jaccpot/scheme.py",
     # the A4 reference force, gated across devices and processes
     "jaccpot/verification/",
+    # sharded checkpoints (M3)
+    "jaccpot/checkpoint.py",
     # what the fused mesh lane (test-distributed-segment) takes its shapes, template,
     # verdict and plan from on the runtime side
     "jaccpot/runtime/fused_provider.py",

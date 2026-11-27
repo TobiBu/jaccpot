@@ -865,6 +865,7 @@ def mesh_force_shard(
     cross_near_sink: Optional[dict] = None,
     axis_name: str = AXIS_NAME,
     force_scale: Optional[Array] = None,
+    targets: Optional[Callable[[Any, Any], Any]] = None,
 ) -> tuple[Array, ...]:
     """One device's self-gravity on the template route (inside ``shard_map``).
 
@@ -900,6 +901,12 @@ def mesh_force_shard(
     force_scale : Optional[Array]
         ``(cap,)`` the previous force's ``f_b`` in input row order (or the
         prepare's seed); required under the criterion, ``None`` without it.
+    targets : Optional[Callable[[Any, Any], Any]]
+        ``targets(provider, topology) -> Any``, evaluated on this device's
+        topology after the force (HH4c: the field of this device's sources at
+        points that are not sources, ``provider.target_field``); its result is
+        appended to the returned tuple. ``None`` (the default): the force alone,
+        the program unchanged.
 
     Returns
     -------
@@ -910,7 +917,7 @@ def mesh_force_shard(
         ``fused_topology.NEEDS_FIELDS`` (whose ``tree_overflow`` also counts a
         level-plan overflow) followed by ``cross.CROSS_NEEDS_FIELDS``
         (:func:`_hook_cross_needs`); with ``force_scale``, then the new ``(cap,)``
-        ``f_b`` (zero on padding rows).
+        ``f_b`` (zero on padding rows); with ``targets``, then its result.
     """
     provider = setup.provider
     topology = _shard_rebuild(
@@ -943,9 +950,10 @@ def mesh_force_shard(
         live_rows = jnp.arange(int(positions.shape[0])) < live
         f_b = jnp.where(live_rows, f_b, jnp.zeros((), f_b.dtype))
     bits, needs = _shard_verdict(topology, cross_hook, cross_near_sink)
-    if f_b is not None:
-        return acceleration, bits, needs, f_b
-    return acceleration, bits, needs
+    out = (acceleration, bits, needs) + (() if f_b is None else (f_b,))
+    if targets is not None:
+        out = out + (targets(provider, topology),)
+    return out
 
 
 def _shard_rebuild(
@@ -1072,7 +1080,8 @@ def mesh_potential_shard(
     cross_near_sink: Optional[dict] = None,
     axis_name: str = AXIS_NAME,
     force_scale: Optional[Array] = None,
-) -> tuple[Array, Array, Array]:
+    targets: Optional[Callable[[Any, Any], Any]] = None,
+) -> tuple[Array, ...]:
     """One device's self-gravity POTENTIAL on the template route (inside ``shard_map``).
 
     The single card's energy program (``ProductionRunner.potential_energy``: a
@@ -1118,14 +1127,18 @@ def mesh_potential_shard(
     force_scale : Optional[Array]
         ``(cap,)`` eq (16b)'s ``f_b`` in input row order (the force's carried one);
         required under the criterion, ``None`` without it.
+    targets : Optional[Callable[[Any, Any], Any]]
+        As :func:`mesh_force_shard`'s (e.g. the potential of this device's
+        sources at points that are not sources); appended to the result.
 
     Returns
     -------
-    tuple[Array, Array, Array]
+    tuple[Array, ...]
         ``(phi, bits, needs)``: ``(cap,)`` in input row order and the positions'
         dtype, zero on padding rows; the ``uint32`` overflow bits and the ``int32``
         needs of the rebuild, as :func:`mesh_force_shard` returns them (the
-        potential is meaningless unless ``overflow_ok(bits)``).
+        potential is meaningless unless ``overflow_ok(bits)``); with ``targets``,
+        then its result.
     """
     provider = setup.provider
     topology = _shard_rebuild(
@@ -1147,6 +1160,8 @@ def mesh_potential_shard(
     live_rows = jnp.arange(int(positions.shape[0])) < live
     phi = jnp.where(live_rows, phi, jnp.zeros((), phi.dtype))
     bits, needs = _shard_verdict(topology, cross_hook, cross_near_sink)
+    if targets is not None:
+        return phi, bits, needs, targets(provider, topology)
     return phi, bits, needs
 
 
@@ -1187,6 +1202,7 @@ def make_mesh_cross_hook(
     near_theta: Optional[float] = None,
     axis_name: str = AXIS_NAME,
     record: Optional[dict] = None,
+    exchange: Optional[str] = None,
 ) -> tuple[Optional[Callable[..., Any]], Optional[dict]]:
     """The cross hook and its near sink for this mesh, as ``setup_fused_force`` builds them.
 
@@ -1210,6 +1226,9 @@ def make_mesh_cross_hook(
         Mesh axis.
     record : Optional[dict]
         The hook's diagnostics record (tracers of the trace that ran it).
+    exchange : Optional[str]
+        The summary exchange (``make_cross_hook(exchange=...)``): ``"all_gather"``,
+        ``"let"``, or ``None`` for ``JACCPOT_CROSS_EXCHANGE``.
 
     Returns
     -------
@@ -1236,6 +1255,7 @@ def make_mesh_cross_hook(
         # keep their far pairs as far apart
         separation_floor=engine._walk_separation_floor(),
         error_criterion=bool(engine._flat_walk_criterion_active()),
+        **({} if exchange is None else {"exchange": exchange}),
     )
     return hook, sink
 
@@ -1334,6 +1354,12 @@ class FusedMeshForce:
         The cross hook's diagnostics record (``make_cross_hook(record=...)``):
         tracers of the trace that ran the hook, for a probe that reads them inside
         it. ``None`` (default): none.
+    cross_exchange : Optional[str]
+        How the summary trees travel between devices: ``"all_gather"`` (every
+        device gets every peer's whole tree) or ``"let"`` (each peer gets the part
+        its cross walk can open, :mod:`jaccpot.distributed.let`; the same pair
+        sets). ``None`` (default): ``JACCPOT_CROSS_EXCHANGE``, unset
+        ``all_gather``.
 
     Raises
     ------
@@ -1357,6 +1383,7 @@ class FusedMeshForce:
         level_floor: Optional[tuple[int, int]] = None,
         axis_name: str = AXIS_NAME,
         cross_record: Optional[dict] = None,
+        cross_exchange: Optional[str] = None,
     ) -> None:
         from jaccpot.distributed.cross import CrossCapacities
 
@@ -1394,6 +1421,8 @@ class FusedMeshForce:
         self.level_floor = None if level_floor is None else tuple(level_floor)
         self.axis_name = axis_name
         self.cross_record = cross_record
+        #: the summary exchange (``make_cross_hook(exchange=...)``; None: the env)
+        self.cross_exchange = cross_exchange
         self.setup: Optional[MeshForceSetup] = None
         #: the walk's peak wavefront a re-plan keeps for the next prepare
         self._peak_floor = 0
@@ -1421,6 +1450,7 @@ class FusedMeshForce:
             near_theta=self.near_theta,
             axis_name=self.axis_name,
             record=self.cross_record,
+            exchange=self.cross_exchange,
         )
 
     @property
@@ -1792,6 +1822,7 @@ class FusedMeshForce:
         live: Array,
         ids: Array,
         force_scale: Optional[Array] = None,
+        targets: Optional[Callable[[Any, Any], Any]] = None,
     ) -> tuple[Array, ...]:
         """One device's self-gravity (:func:`mesh_force_shard`; inside ``shard_map``).
 
@@ -1807,11 +1838,15 @@ class FusedMeshForce:
             ``(cap,)`` global ids; unused (the rows come back in input order).
         force_scale : Optional[Array]
             ``(cap,)`` the previous force's ``f_b`` (:attr:`scale_carry` only).
+        targets : Optional[Callable[[Any, Any], Any]]
+            ``targets(provider, topology)`` on this device's topology
+            (:func:`mesh_force_shard`; HH4c's field at the clusters' stars).
 
         Returns
         -------
         tuple[Array, ...]
-            ``(acceleration, bits, needs)``, then ``f_b`` with ``force_scale``.
+            ``(acceleration, bits, needs)``, then ``f_b`` with ``force_scale``,
+            then the ``targets`` result.
         """
         del ids
         return mesh_force_shard(
@@ -1823,6 +1858,7 @@ class FusedMeshForce:
             cross_near_sink=self.near_sink,
             axis_name=self.axis_name,
             force_scale=force_scale,
+            **({} if targets is None else {"targets": targets}),
         )
 
     def potential_shard(
@@ -1832,7 +1868,8 @@ class FusedMeshForce:
         live: Array,
         ids: Array,
         force_scale: Optional[Array] = None,
-    ) -> tuple[Array, Array]:
+        targets: Optional[Callable[[Any, Any], Any]] = None,
+    ) -> tuple[Array, ...]:
         """One device's self-gravity potential (:func:`mesh_potential_shard`; inside ``shard_map``).
 
         Called like :meth:`shard`: inside the caller's ``shard_map``, under
@@ -1853,16 +1890,19 @@ class FusedMeshForce:
         force_scale : Optional[Array]
             ``(cap,)`` the force's carried ``f_b`` (:attr:`scale_carry` only): the
             rebuild's thresholds, so the lists are the force's.
+        targets : Optional[Callable[[Any, Any], Any]]
+            As :meth:`shard`'s, on the potential's topology (appended).
 
         Returns
         -------
-        tuple[Array, Array]
+        tuple[Array, ...]
             ``(phi, bits)``: ``(cap,)`` in the positions' dtype, zero on padding
             rows, and the ``uint32`` overflow bits of its rebuild (the potential is
-            meaningless unless ``overflow_ok`` of their mesh-wide OR holds).
+            meaningless unless ``overflow_ok`` of their mesh-wide OR holds); then
+            the ``targets`` result when given.
         """
         del ids
-        phi, bits, _ = mesh_potential_shard(
+        out = mesh_potential_shard(
             self._setup_or_raise(),
             positions,
             masses,
@@ -1871,8 +1911,11 @@ class FusedMeshForce:
             cross_near_sink=self.near_sink,
             axis_name=self.axis_name,
             force_scale=force_scale,
+            **({} if targets is None else {"targets": targets}),
         )
-        return phi, bits
+        if targets is not None:
+            return out[0], out[1], out[3]
+        return out[0], out[1]
 
     def with_grad_plan(
         self, positions: Array, masses: Array, counts: Array

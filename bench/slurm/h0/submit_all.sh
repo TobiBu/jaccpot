@@ -67,12 +67,18 @@ JOBS=(
   "escaper|1|1|04:00:00|yes|ESC: escapers on/off at 1e8, one card (the Sgr IC)"
   "a1|1|1|06:00:00|yes|A1: the dehnen_error stall from the 1e8 restarts (net/floor/geo07) + err rows"
   "a3|1|1|04:00:00|yes|A3: summed vs legacy drift at 1e8 and 2.6e5"
+  "hh|1|1|03:00:00|yes|HH2a: target_points vs the galaxy step at 1e8 x 1e4-1e6, the 1e8 back-reaction"
+  "hh3|1|1|04:00:00|yes|HH3a: the K-cluster slow step (K 10 x 1e4, 150 x 1e3) vs the galaxy step at 1e8"
+  "hh4a|1|1|05:00:00|yes|HH4a: the internal direct sum's share of a slow step, fixed vs adaptive steps, M 1e3-1e5"
+  "hh4c|1|1|07:00:00|yes|HH4c: the clusters on the mesh, one process on 1/2/4 cards, 1e7-2e8 galaxy + K clusters"
   "m1_node1|1|$G|02:00:00|yes|M1: momentum local vs cross, 1 GPU and 4 x 1 GPU"
   "m1_node2|2|$G|01:30:00|yes|M1: momentum local vs cross, 8 x 1 GPU over two nodes"
   "m2g_node1|1|$G|03:30:00|yes|M2G: 4 processes x 1 GPU vs 1 x 4, bitwise + timing"
   "m2g_node2|2|$G|02:00:00|yes|M2G: 8 x 1 GPU over two nodes + the barrier probe"
   "mesc_node1|1|$G|03:00:00|yes|MESC: escapers on the mesh at 1e8, 4 x 1 GPU (the Sgr IC)"
   "mesc_node2|2|$G|02:30:00|yes|MESC: escapers on the mesh at 1e8, 8 x 1 GPU (the Sgr IC)"
+  "m3_node1|1|$G|02:00:00|yes|M3: sharded checkpoint I/O per rank at 1e8, elastic 4 -> 2/1 GPUs + chaining"
+  "m3_node4|4|$G|02:00:00|yes|M3: sharded checkpoint I/O per rank at 1e9 on 16 GPUs, elastic 16 -> 12/8"
   "a4|-|-|per ladder|no|A4 accuracy suite: IC job (CPU) + one array per ladder and tier + summary"
 )
 
@@ -135,10 +141,20 @@ if [ "${SMOKE:-}" = 1 ]; then
     echo "=== SMOKE $name: $what  $(date -Is)"
     gpn=2
     [ "$nodes" = 2 ] && gpn=1
+    [ "$nodes" = 4 ] && gpn=1
     start=$SECONDS
     if SMOKE=1 H0_JACCPOT=$H0_JACCPOT H0_RUN=$H0_RUN H0_JOB=$name H0_GPUS_PER_NODE=$gpn \
       bash "$H0_DIR/jobs/$name.sh" > "$H0_RUN/logs/$name.out" 2>&1; then
-      echo "    ok in $((SECONDS - start)) s (log $H0_RUN/logs/$name.out)"
+      # the per-row benches record a failed row as a FAILED line and go on (the job still exits 0); s1b times
+      # the GPU kernels themselves, so on the CPU every kernel "fails" by design (the preflight's rule too)
+      nf=0
+      [ "$name" = s1b ] || nf=$(grep -c FAILED "$H0_RUN/logs/$name.out" || true)
+      if [ "$nf" -gt 0 ]; then
+        echo "    rows FAILED: $nf FAILED line(s) in $((SECONDS - start)) s (log $H0_RUN/logs/$name.out)"
+        failed+=("$name")
+      else
+        echo "    ok in $((SECONDS - start)) s (log $H0_RUN/logs/$name.out)"
+      fi
     else
       rc=$?
       echo "    FAILED rc=$rc in $((SECONDS - start)) s (log $H0_RUN/logs/$name.out)"

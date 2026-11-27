@@ -87,7 +87,12 @@ from yggdrax import TreeDepthError
 
 from jaccpot.escapers import EscaperPolicy
 from jaccpot.runtime.fmm_state import check_drift_order
-from jaccpot.scheme import check_mesh_scheme, check_scheme, scheme_record
+from jaccpot.scheme import (
+    check_mesh_scheme,
+    check_scheme,
+    is_carried_scheme,
+    scheme_record,
+)
 
 __all__ = [
     "DIAGNOSTICS",
@@ -344,6 +349,12 @@ class SegmentEdge:
     plan : dict
         The plan the segment ran with: leaf capacity, validated walk caps, level
         registry, depth bound, force key.
+    carried : Any
+        A carried scheme's carry at this edge (``ProductionRunner(scheme=<a
+        jaccpot.scheme.CarriedScheme>)``, e.g. the clusters; HH3b), valid during
+        the callback; ``None`` otherwise. ``state``/``masses`` are then the
+        galaxy's rows in the caller's order and ``self_acceleration`` their slow
+        acceleration.
     """
 
     step: int
@@ -356,6 +367,7 @@ class SegmentEdge:
     self_acceleration: Any
     diagnostics: Optional[dict]
     plan: dict
+    carried: Any = None
 
     def state_host(self) -> np.ndarray:
         """The state as a host array (a copy).
@@ -516,6 +528,10 @@ class RunResult:
         unknown), ``transfers`` (particles that changed side). ``state`` and
         ``masses`` are in the CALLER's order; ``handle``'s arrays in the internal
         one (a continuation re-orders the state).
+    carried : Any
+        A carried scheme's final carry (``ProductionRunner(scheme=<a
+        jaccpot.scheme.CarriedScheme>)``; ``handle`` is then ``None`` and a
+        continuation consumes this), else ``None``.
     """
 
     state: Any
@@ -536,6 +552,7 @@ class RunResult:
     state_owned: bool = True
     mode: str = "single"
     escapers: Optional[dict] = None
+    carried: Any = None
 
 
 def segment_lengths(num_steps: int, steps: int) -> tuple:
@@ -666,6 +683,13 @@ class MeshRunConfig:
     migration_cap : Any
         ``migrate=True``: the migration buffer's rows per device, ``"auto"`` (the
         default: sized from one step's drift at the first segment) or an int.
+    checkpoint : str
+        The restart format :meth:`ProductionRunner.save_restart` writes:
+        ``"npz"`` (one file through one host, as before), ``"orbax"`` (a sharded
+        checkpoint directory, :mod:`jaccpot.checkpoint`: every process writes its
+        own shards; needs the ``jaccpot[io]`` extra) or ``"auto"`` (the default:
+        ``"orbax"`` under several processes, else ``"npz"``). A restore reads
+        either, whatever this says.
     """
 
     mesh: Any
@@ -677,6 +701,7 @@ class MeshRunConfig:
     force: Any = None
     migrate: bool = True
     migration_cap: Any = "auto"
+    checkpoint: str = "auto"
 
     def __post_init__(self) -> None:
         if len(tuple(getattr(self.mesh, "axis_names", ()))) != 1:
@@ -692,6 +717,11 @@ class MeshRunConfig:
             raise ValueError("MeshRunConfig.repartition_every must be >= 0")
         if int(self.num_samples) < 1:
             raise ValueError("MeshRunConfig.num_samples must be >= 1")
+        if self.checkpoint not in ("auto", "npz", "orbax"):
+            raise ValueError(
+                "MeshRunConfig.checkpoint must be 'auto', 'npz' or 'orbax', got "
+                f"{self.checkpoint!r}"
+            )
         if self.migration_cap != "auto" and int(self.migration_cap) < 1:
             raise ValueError(
                 f"MeshRunConfig.migration_cap must be 'auto' or >= 1, got "
@@ -1208,11 +1238,20 @@ class SnapshotWriter:
         collective: every process must call the writer) and keep no path. One
         process: no effect. In memory (``directory=None``) every process keeps
         its snapshots.
+    sharded : bool
+        Write each snapshot as a sharded checkpoint directory
+        ``<prefix>_<step:08d>/`` (:mod:`jaccpot.checkpoint`; the ``jaccpot[io]``
+        extra) instead of a ``.npz``: in the multi-GPU mode the layout's
+        ``state``, ``masses``, ``ids`` and ``count`` (and the escaper tail's) as
+        they live on the mesh, every process writing its own shards -- nothing
+        passes through one host; on one card the state and masses. Read one back
+        by id with :func:`jaccpot.checkpoint.load_checkpoint`. Needs
+        ``directory``; ``all_processes`` has no effect.
 
     Raises
     ------
     ValueError
-        If ``every`` is below 1.
+        If ``every`` is below 1, or ``sharded`` without a directory.
     """
 
     def __init__(
@@ -1223,14 +1262,18 @@ class SnapshotWriter:
         initial: bool = True,
         prefix: str = "snapshot",
         all_processes: bool = False,
+        sharded: bool = False,
     ) -> None:
         if int(every) < 1:
             raise ValueError("SnapshotWriter.every must be >= 1")
+        if sharded and directory is None:
+            raise ValueError("SnapshotWriter(sharded=True) needs a directory")
         self.directory = directory
         self.every = int(every)
         self.initial = bool(initial)
         self.prefix = str(prefix)
         self.all_processes = bool(all_processes)
+        self.sharded = bool(sharded)
         self.snapshots: list = []
         self.paths: list = []
         if directory is not None:
@@ -1248,6 +1291,9 @@ class SnapshotWriter:
             return
         if edge.segment % self.every:
             return
+        if self.sharded:
+            self._write_sharded(edge)
+            return
         state = edge.state_host()  # every process: a gather under several
         if self.directory is None:
             self.snapshots.append(
@@ -1264,6 +1310,50 @@ class SnapshotWriter:
             time=np.asarray(edge.time, np.float64),
         )
         self.paths.append(path)
+
+    def _write_sharded(self, edge: SegmentEdge) -> None:
+        """Write ``edge``'s snapshot as a sharded checkpoint (every process calls it).
+
+        Parameters
+        ----------
+        edge : SegmentEdge
+            The edge.
+        """
+        import jax
+        import jax.numpy as jnp
+
+        from jaccpot.checkpoint import write_checkpoint
+
+        assert self.directory is not None
+        layout = getattr(edge, "layout", None)
+        if layout is not None:
+            arrays = {
+                "state": layout.state,
+                "masses": layout.masses,
+                "ids": layout.ids,
+                "count": layout.count,
+            }
+            ids_of = {"state": "ids", "masses": "ids"}
+            tail = getattr(edge, "escapers", None)
+            if tail is not None and int(tail.total) > 0:
+                for name in ("state", "masses", "ids", "count"):
+                    arrays[f"tail_{name}"] = getattr(tail, name)
+                ids_of.update(tail_state="tail_ids", tail_masses="tail_ids")
+        else:
+            state = jnp.asarray(edge.state_host())
+            arrays = {
+                "state": state,
+                "ids": jax.device_put(
+                    np.arange(state.shape[0], dtype=np.int32),
+                    next(iter(state.devices())),
+                ),
+            }
+            ids_of = {"state": "ids"}
+        path = os.path.join(self.directory, f"{self.prefix}_{edge.step:08d}")
+        meta = {"kind": "snapshot", "step": int(edge.step), "time": float(edge.time)}
+        self.paths.append(
+            write_checkpoint(path, arrays, meta, id_arrays=ids_of)["path"]
+        )
 
 
 def _writes_here(all_processes: bool) -> bool:
@@ -1368,6 +1458,80 @@ def load_restart(path: Union[str, "os.PathLike"]) -> tuple:
         raise ValueError(
             f"{path} is not a {RESTART_FORMAT} file (format {meta.get('format')!r})"
         )
+    return arrays, meta
+
+
+def _single_card_restart(path: Union[str, "os.PathLike"]) -> tuple:
+    """A multi-GPU run's sharded checkpoint as a single card's restart (by id).
+
+    The state, masses and f_b by id (:func:`jaccpot.checkpoint.load_checkpoint`,
+    every shard checked); the carried total acceleration as the start force when
+    the run had no external field (with one the single card evaluates its start
+    force: the self-gravity is not separable from the total); an escaper split's
+    order (tree rows first). The plan is left to the single card's prepare (none
+    of the mesh's carries over): the continuation is correct, not bitwise.
+
+    Parameters
+    ----------
+    path : Union[str, os.PathLike]
+        The checkpoint.
+
+    Returns
+    -------
+    tuple
+        ``(arrays, meta)`` as :func:`load_restart` returns them.
+
+    Raises
+    ------
+    ValueError
+        If it is not a restart checkpoint.
+    """
+    from jaccpot.checkpoint import load_checkpoint
+
+    by_id, written = load_checkpoint(path)
+    if written.get("mesh") is None or "counters" not in written:
+        raise ValueError(f"{path} is not a restart checkpoint (a snapshot?)")
+    field = written["external"]["field"]
+    arrays = {"state": by_id["state"], "masses": by_id["masses"]}
+    if field is None and "acceleration" in by_id:
+        arrays["self_acceleration"] = by_id["acceleration"]
+    if "force_scale" in by_id:
+        arrays["force_scale"] = by_id["force_scale"]
+    meta = {
+        "format": RESTART_FORMAT,
+        "counters": written["counters"],
+        "baselines": written["baselines"],
+        "plan": {
+            "leaf_capacity": None,
+            "walk_caps": None,
+            "level_widths": [],
+            "level_counts": [],
+            "upward_num_levels": None,
+            "force_key": None,
+        },
+        "digests": {},
+        "template_shapes": None,
+        "external": {
+            "field": field,
+            "params_sha256": written["external"]["params_sha256"],
+            "total_is_self": field is None,
+        },
+        "fingerprint": written["fingerprint"],
+        "from_mesh": written["mesh"],
+    }
+    if "scheme" in written:
+        meta["scheme"] = written["scheme"]
+    escapers = written.get("escapers")
+    if escapers is not None:
+        meta["escapers"] = {
+            k: v
+            for k, v in escapers.items()
+            if k not in ("tail_cap", "tail_grown", "recuts")
+        }
+        escaper = by_id.get("escaper")
+        if escaper is not None and escaper.any():
+            ids = np.arange(escaper.shape[0], dtype=np.int32)
+            arrays["escaper_order"] = np.concatenate([ids[~escaper], ids[escaper]])
     return arrays, meta
 
 
@@ -1867,6 +2031,16 @@ class ProductionRunner:
         self.step_callback_stride = int(step_callback_stride)
         #: the integration scheme (``None``: the built-in KDK)
         self.scheme = check_scheme(scheme)
+        if is_carried_scheme(self.scheme) and (
+            external_acceleration_fn is not None
+            or external_potential_fn is not None
+            or step_callback is not None
+        ):
+            raise ValueError(
+                f"{type(self.scheme).__name__} carries its own block and programs "
+                "(the clusters): no external field and no in-scan step_callback on "
+                "that path yet; use callbacks at the segment edges"
+            )
         if escapers is not None and not isinstance(escapers, EscaperPolicy):
             raise TypeError(
                 "escapers must be a jaccpot.escapers.EscaperPolicy, got "
@@ -1903,6 +2077,20 @@ class ProductionRunner:
             # I2: the scheme runs on each device's rows; one whose step reads
             # other rows must have a mesh form
             check_mesh_scheme(scheme)
+            if is_carried_scheme(self.scheme):
+                # HH4c: a carried scheme's mesh form -- the same loop
+                # (jaccpot.carried), the scheme bound to the mesh; no MeshBackend
+                if escapers is not None:
+                    raise ValueError(
+                        f"{type(self.scheme).__name__} on the mesh runs without the "
+                        "escaper path (the clusters' mesh rows hold stripped stars, "
+                        "not escapers, yet): pass escapers=None, or run on one card"
+                    )
+                self.mesh = (
+                    mesh if isinstance(mesh, MeshRunConfig) else MeshRunConfig(mesh)
+                )
+                self.scheme = self.scheme.bind_mesh(self.mesh.mesh)
+                return
             if scheme is not None and escapers is not None:
                 raise ValueError(
                     "the multi-GPU mode runs a scheme without the escaper path: the "
@@ -1980,6 +2168,22 @@ class ProductionRunner:
             When the eager prepare's tree is deeper than yggdrax's
             ``MAX_TREE_LEVELS``; the message adds the IC guard's report.
         """
+        if is_carried_scheme(self.scheme):
+            # a carried scheme (the clusters, HH3b; on the mesh through its mesh
+            # form, HH4c): its carry, the runner's loop
+            from jaccpot.carried import run_carried
+
+            return run_carried(
+                self,
+                state,
+                masses,
+                dt=dt,
+                num_steps=num_steps,
+                t0=t0,
+                force_params=force_params,
+                external_params=external_params,
+                restart_from=restart_from,
+            )
         if self._mesh_backend is not None:
             return self._mesh_backend.run(
                 state,
@@ -2029,13 +2233,20 @@ class ProductionRunner:
             split_in = res.escapers
             res.state = res.handle = None  # consumed
         elif isinstance(restart_from, (str, os.PathLike)):
-            arrays, meta = load_restart(restart_from)
+            from jaccpot.checkpoint import is_checkpoint
+
+            if is_checkpoint(restart_from):
+                # a multi-GPU run's sharded checkpoint, continued on one card
+                arrays, meta = _single_card_restart(restart_from)
+            else:
+                arrays, meta = load_restart(restart_from)
             split_in = meta.get("escapers")
             if meta.get("mesh") is not None:
                 raise ValueError(
                     f"{restart_from} was written by the multi-GPU mode (on "
                     f"{meta['mesh'].get('ndev')} devices): continue it with "
-                    "ProductionRunner(..., mesh=...)"
+                    "ProductionRunner(..., mesh=...); one card continues the "
+                    "mode's sharded checkpoints (MeshRunConfig(checkpoint='orbax'))"
                 )
             state_now = jnp.asarray(arrays["state"])
             masses_now = jnp.asarray(arrays["masses"])
@@ -2700,6 +2911,11 @@ class ProductionRunner:
             failed rebuild's overflow bits, ``None`` when it fitted). With
             ``live_rows`` also ``couple`` (``W_c``) and ``kinetic_escapers``.
 
+        Raises
+        ------
+        ValueError
+            Under a carried scheme (its energy is the scheme's, in the rows).
+
         Notes
         -----
         THE PLAN (#488). The program's key holds the provider's key and the level
@@ -2718,6 +2934,11 @@ class ProductionRunner:
         """
         import jax
 
+        if is_carried_scheme(self.scheme):
+            raise ValueError(
+                "a carried scheme's energy is its own (scheme.energy(carry); the "
+                "diagnostics rows carry it): potential_energy is the built-in path's"
+            )
         prov = handle.provider
         field = self.external_potential_fn
         force_key = handle.force_key
@@ -3107,6 +3328,11 @@ class ProductionRunner:
         RuntimeError
             Before the first segment (step 0 is the run's own input).
         """
+        if is_carried_scheme(self.scheme):
+            # a carried scheme: ``*.npz`` a file, any other path an orbax checkpoint
+            from jaccpot.carried import save_carried
+
+            return save_carried(self, path)
         if self._mesh_backend is not None:
             return self._mesh_backend.save_restart(path)
         import jax

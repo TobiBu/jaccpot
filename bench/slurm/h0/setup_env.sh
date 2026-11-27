@@ -97,6 +97,9 @@ checkout "$H0_MIMIRAX_URL" "$H0_MIMIRAX_COMMIT" "$H0_ROOT/src/mimirax"
 (checkout "$H0_ODISSEO_URL" "$H0_ODISSEO_COMMIT" "$H0_ROOT/src/Odisseo") \
   || log "WARNING: Odisseo not cloned at $H0_ODISSEO_COMMIT: job a4 then needs A4_ODISSEO (bench/slurm/a4/site.env)"
 
+# (H2: the src/nornax-hh3 worktree of job "hh3" is retired: nornax main has HH3a's FusedClustersForce. An older
+# root may still hold it; nothing reads it.)
+
 PRE=$H0_ROOT/src/yggdrax-pre104
 if [ ! -e "$PRE/.git" ]; then
   git -C "$H0_ROOT/src/yggdrax" worktree add --quiet --detach "$PRE" "$H0_YGGDRAX_COMMIT"

@@ -1434,3 +1434,1193 @@ one shared A100-PCIE-40GB (card 7, autocvd), A and A-vs-A. B/p, far-pair counts 
   - bench-tooling shard 155 passed;
   - the top-level `tests/unit` guards 94 passed with `JACCPOT_RUNTIME_TYPECHECK=1`;
   - pre-commit clean on every touched file.
+
+## HH — the field at points that are not sources, for hybrid Hermite (session 1, 2026-11-11)
+
+Multi-node plan U6: globular clusters with direct-sum internal dynamics in a live Milky Way. jaccpot owns the force.
+This session lands `target_points` (#302) in the fused lane. The scheme is nornax's (`nornax.hybrid.HybridHermite`,
+`nornax.adapters.FusedHybridForce`), and the design note is nornax `docs/hybrid_hermite.md`.
+
+**What was built.**
+- `jaccpot/runtime/target_points.py` and `FusedForceProvider.plan_targets` / `target_field` / `step_with_targets`
+  evaluate the sources' field (and optionally the potential and eq (16b)'s f_b) at M massless points. How it works:
+  - the topology's upward pass is rerun on its tree;
+  - the points are Morton-sorted into groups of 32;
+  - a one-sided group x node walk applies either the geometric angle with the separation floor, or eq (16a) with the
+    group's own `adaptive_eps * min f_b` and M2P's error term at the group's closest member;
+  - the far field is M2P per point, the near field the engine's softened kernel.
+- The points enter neither the tree, the walk, the force scale, nor the topology. `step_with_targets`' source
+  accelerations and verdict bits equal `step`'s, bit for bit, under both MACs (test).
+- Capacities are static (`TargetPlan`): moving points recompile nothing (test: one trace for three point sets). An
+  overflow is reported (`ok`, `needs`) and `plan.grown(needs)` re-plans.
+- The default path is unchanged: identity vs `w5-main-cpu` (see below).
+
+**Why the far field is M2P, not a local expansion about each group.** The first version used M2L to the group centre,
+then L2P. On sparse groups its group-radius truncation error added coherently over every accepted node: 5.2e-4 rel
+at eps 1e-4 on points far outside the box, whatever the source nodes. With M2P per point the same points give
+6.0e-6.
+
+**Accuracy** (CPU route, `galaxy` preset with leaf 16, p4, float32 lane, ferrers3 eps 0.01; 4000 Gaussian sources,
+700 points: inside, a tight clump, far outside, on top of sources), rel-L2 against an fp64 direct sum:
+
+| criterion | all points | inside | clump | far | coincident | source lane (same sources) |
+|---|---|---|---|---|---|---|
+| geometric θ 0.6 | 3.0e-4 | 1.6e-5 | 8.6e-4 | 4.8e-6 | 2.9e-5 | 2.3e-3 |
+| `dehnen_error` 1e-4 | 4.0e-5 | 2.5e-5 | 9.4e-5 | 4.8e-6 | 2.0e-5 | 1.9e-4 |
+
+The geometric criterion's error at a point is its tolerance's, about 2x the source lane's rms on a 512-particle
+Plummer galaxy. On a 32-star clump at r = 0.8 (`large_n_gpu`, leaf 16, p4) it is 5.1e-3 / 1.0e-3 / 7.7e-5 at
+θ 0.6 / 0.4 / 0.25, against a source lane rms of 2.5e-3 / 4.7e-4 / 4.6e-5. Use `dehnen_error` for clusters.
+
+**Option A vs B** (nornax `docs/hybrid_hermite.md`). Galaxy: Hernquist, 2e4 particles. Cluster: Plummer, 1e3 stars,
+M_c 1e-3, r_c 0.01, at R = 1. The table gives the slow-force error on the cluster's stars, COM-subtracted, over the
+rms tidal field:
+
+| eps_g | criterion | A: stars stay galaxy sources, intra-cluster pairs subtracted | B: `target_points` |
+|---|---|---|---|
+| 0.002 | geometric θ 0.6 | 0.43 | 0.029 |
+| 0.002 | `dehnen_error` 1e-4 | 0.036 | 0.0047 |
+| 0.02 | geometric θ 0.6 | 0.013 | 0.032 |
+| 0.02 | `dehnen_error` 1e-4 | 0.017 | 0.0050 |
+
+Decision: B (as U6). A wins only with the geometric criterion and a galaxy kernel whose support covers the cluster.
+
+**Tests.**
+- `tests/integration/strict/test_target_points.py`: 14 passed, 2 skipped by design, on the CPU route, both MACs, with
+  and without `JACCPOT_RUNTIME_TYPECHECK=1` (3.0 min at `-n 2`, peak RSS 2.2 GB, loaded host).
+- It runs in a new shard, `integration-strict-targets` (`test_shards.py check` rc 0, 3213 covered).
+- The top-level `tests/unit` guards pass with `JACCPOT_RUNTIME_TYPECHECK=1` after `bootstrap_target_force_scale`
+  joined `__all__`; pre-commit is clean.
+
+**The GPU gate's OOM and the fix.**
+- The first GPU functional run (galaxy 1e6 + cluster 1e4, `nornax.adapters.FusedHybridForce`, card 1, 12:47) failed
+  with RESOURCE_EXHAUSTED: 14.92 GiB, inside `plan_target_points` for the back-reaction (1e6 galaxy points on the
+  cluster's tree).
+- The cause: every target group got the WORST group's far / near capacity. The per-point M2P gather dominated.
+  Compiled temporaries measured on CPU (`memory_analysis`, N = 2e4, p6, leaf 64):
+  `group_block x group_size x (far_cap x ~7.4 KB + near_cap x leaf_cap x ~30 B)`. That is 0.93 -> 3.70 GiB going from
+  far_cap 256 to 1024 at block 16. The galaxy groups next to the cluster needed ~1e3 cluster nodes, and all 31,250
+  groups paid for them.
+- The fix (a0a25a72):
+  - flat (group, node) pair lists whose lengths are TOTAL capacities;
+  - the walk in blocks sized from a 256 MiB budget (a large tree walks one group at a time);
+  - M2P / P2P in chunks of 128 pairs with scatter-add.
+- Accuracy is unchanged (3.0e-4 / 4.0e-5 above). A new regression test checks a dense clump among far points stays
+  under 256 MiB of compiled temporaries.
+- Memory vs M at N = 1e6 (Hernquist galaxy; Plummer cluster r_c 0.005; p6, leaf 64), compiled temporaries:
+
+  | direction | M (stars) | source nodes | walk block | far / near pairs (plan) | temporaries |
+  |---|---|---|---|---|---|
+  | galaxy -> stars | 1e3 | 120,831 | 32 | 24,448 / 1,024 | 450 MiB |
+  | galaxy -> stars | 1e4 | 120,831 | 32 | 234,624 / 4,352 | 372 MiB |
+  | galaxy -> stars | 1e5 | 120,831 | 32 | 2,327,424 / 33,664 | 389 MiB |
+  | stars -> 1e6 galaxy points | 1e3 | 2,047 | 64 | 49,408 / 33,280 | 102 MiB |
+  | stars -> 1e6 galaxy points | 1e4 | 2,047 | 64 | 55,168 / 207,104 | 98 MiB |
+  | stars -> 1e6 galaxy points | 1e5 | 14,335 | 64 | 68,608 / 1,774,208 | 125 MiB |
+
+- **GPU functional gate, PASS.** A100 card 1, `on-free-card`, contended, so no timing claims:
+  - galaxy 1e6 (galaxy preset, `dehnen_error` 1e-4, leaf 64, p6, eps_g 0.005) + Plummer cluster 1e4 (M_c 1e-4,
+    r_c 0.005, eps_c r_c/20, Hermite-4, n_sub 16), `cross="fmm"`;
+  - 100 slow steps of dt 1e-3: both verdicts hold in every segment, |dE/E| <= 9.0e-9, |dP| <= 1.3e-10;
+  - device peak 7.37 GB for the whole program;
+  - plans: stars far 123,136 / near 3,840; back-reaction far 87,680 / near 2,707,072
+    (`hh/runs/gpu_functional_1e6_1e4.json`).
+- **Two more defects the larger runs found, both fixed:**
+  - The cluster provider carried the galaxy's softening (support 0.012 vs r_c 0.005). Its own walk then made every
+    pair of a compact cluster near, and at 1e5 stars the prepare's flat walk overflowed a 2.7e8 queue. The fix
+    (2d506959) is `target_field(..., softening=)` / `plan_targets(..., softening=)`: the points' pair softening, with
+    the separation floor following it. The cluster's tree keeps a small softening, and the back-reaction takes the
+    galaxy's.
+  - nornax's energy ledger built a dense M x M matrix for W_cc (74.5 GiB at 1e5 stars). It is now a blocked sum
+    (nornax cce59ad).
+- **GPU gate rerun on the final code:** 1e6 + 1e4, card 6, the same physics numbers (|dE/E| <= 9.0e-9,
+  |dP| <= 1.3e-10, verdicts ok), device peak **1.01 GiB** (`gpu_functional_1e6_1e4_v3.json`).
+- **Probe at 1e7 + 1e5** (card 6, 8 steps): verdicts ok, |dE/E| <= 9.2e-9, |dP| <= 2e-11, device peak **5.34 GiB**.
+  Plans: stars far 1,297,280 / near 30,464; back-reaction far 804,864 / near 17,231,488 (`gpu_probe_1e7_1e5.json`).
+- **Production shape: 1e8 galaxy + 1e5-1e6 stars on one A100.** This is an estimate, not a run.
+  - *Galaxy -> stars only:* fits. The lists are ~23 far pairs per star x 8 B (0.2 GB at 1e6 stars), the temporaries
+    are under 0.5 GB, and the walk block drops to 1 group (one 1.2e7-node block is ~0.8 GB). All of that sits on top
+    of the runner's 214-330 B/p, i.e. 21-33 GB.
+  - *The FMM back-reaction over all 1e8 galaxy points:* adds ~100 B per galaxy point of per-point transients (the
+    sorted copy, groups, outputs, scatter carries), ~10 GB, plus its near list (~1.7 pairs per point x 8 B,
+    ~1.4 GB). That is marginal or over at 40 GB.
+    Fixes for session 2:
+    - evaluate the back-reaction over galaxy-point slices; or
+    - use the cluster's multipole for distant galaxy particles and target points only within a few cluster radii.
+  - *Time, not memory, binds at 1e8:* the dense walk is O(groups x nodes), 3e3-3e4 star groups x 1.2e7 galaxy nodes
+    = 4e10-4e11 MAC tests per step. Production needs a frontier walk (yggdrax). Timings belong on HoreKa.
+- **Identity:** `w5-main-cpu` vs `hh-tip2-cpu` (a0a25a72) and `hh-tip3-cpu` (2d506959): PASS 36/36 both.
+
+**Left on #302 (stays open):**
+- gradients through the target walk;
+- `dehnen_theta`;
+- `mac_force_scale_floor` on the points;
+- the solver facade's `target_points=`;
+- the mesh;
+- replacing §7's zero-mass trick;
+- a frontier walk instead of the dense group x node one. Memory is bounded; at 1e8 x 1e5-1e6 the walk's
+  O(groups x nodes) WORK binds.
+## M3 — sharded checkpoints and elastic restarts (orbax; 2026-11-11)
+
+The multi-GPU mode's restart files and snapshots no longer pass through one host. `jaccpot/checkpoint.py` (new) writes
+ONE orbax checkpoint directory per checkpoint: the mesh layout's arrays as they live on the devices (each process writes
+its own shards, OCDBT; nothing gathered, nothing copied on the device) and the `.npz` restart's `meta` plus a
+**manifest** (sha256 of every shard's bytes; an order- and split-independent 64-bit set hash per array over the live
+rows keyed by id). `docs/production.md`, "Sharded checkpoints", is the guide.
+
+**Decisions** (unattended session; recorded here and in `mn-scratch/m3/STATUS.md`):
+- **orbax as stored arrays, own digests.** U5 asked for orbax. orbax refuses per-device leaves under several
+  processes (a fully addressable array "in a multi-host setting"), so the checkpoint stores the global layout arrays
+  and the per-shard digests are the manifest's own (orbax's zarr data chunks carry no checksum; only the shard index
+  has a crc32c). astronomix's checkpoint module was not on this machine; the standard orbax API is used
+  (`Checkpointer(CompositeCheckpointHandler)`, `PyTreeSave` / `PyTreeRestore` with shardings, `JsonSave`).
+- **Elastic restores re-decompose from the layout order, not from by-id ranges.** A by-id range per process would
+  make every process read every old shard (`O(N)`); instead orbax re-shards the written rows onto the new mesh in
+  equal blocks, each process compacts its live rows (`O(N/P)`), and ONE repartition program (the decomposition's
+  `_repartition_shard`, any input block size -> `cap`) makes the Morton domains, the carried total acceleration and
+  f_b routed with their particles. The same Morton domains result; only the even split the sample sort starts from
+  differs (round-off, plus the pivots' sampling).
+- **One card keeps its `.npz`** (one host holds the state anyway; its programs and files unchanged; old files load).
+  Cross mode: a mesh checkpoint continues on one card (by id), a single card's `.npz` on the mesh (every process reads
+  the file, a single card's N fits one host).
+- **`MeshRunConfig(checkpoint="auto"|"npz"|"orbax")`**, default `"auto"`: the sharded checkpoint under several
+  processes, the `.npz` in one (the one-process default stays byte for byte what it was). The `.npz` is refused
+  under several processes (M2's refusal, narrowed to the format).
+- **Fingerprint comparison without the launch.** `JACCPOT_MP_*` and XLA's forced CPU device count are left out of
+  the restore's comparison (mesh mode only): a checkpoint written by 2 processes continues BITWISE in 1 process x 2
+  devices and back. The written fingerprint is unchanged.
+- orbax-checkpoint **0.12.9** (tensorstore 0.1.86) is the `io` extra; locally in an overlay
+  (`mn-scratch/m3/site-orbax`, `--target`, the venv's versions as constraints, every duplicate of a venv package
+  removed: jax / jaxlib / numpy / the CUDA plugin still resolve from the venv). The HoreKa venv pins the closure
+  (`bench/slurm/h0/requirements.txt`, 50 packages).
+
+**Gates (CPU, this host, jaccpot m3/sharded-io).**
+
+| gate | configuration | result |
+| --- | --- | --- |
+| identity | `provider_hlo_identity compare w5-main-cpu m3-tip-cpu` | **PASS 36/36** |
+| 1 same count | ESC's Plummer + 8 fliers, `DirectMeshForce`, migrating, energy at every edge, a checkpoint every edge; 2 devices: 1 process x 2 and 2 processes x 1 (gloo); escapers on and off | restart from segment 3 by a fresh runner == one go **bitwise** (state, acceleration, every edge's diagnostics, ledger); a chain of 3 runs == one go bitwise; sp == mp bitwise (arrays and JSON) |
+| 1 across process counts | written by 2 processes, restored by 1 x 2 (and the reverse) | **bitwise**, no warning, `layout="checkpoint"` |
+| 1 fused | ESC's system, fused CPU lane, geometric MAC, 2 devices | same-count restore: state identical (0.0) |
+| 2 elastic | written on 2 devices -> 4 (1 x 4 and 4 x 1: equal to each other **bitwise**), 4 -> 2 processes | within 1e-5 x scale of one go (direct force is partition-independent: the gap is the escapers' mesh-order sums); `layout="decomposed"`, `mesh_layout` named |
+| 2 cross mode | fused CPU lane, geometric MAC, escapers crossing (1 -> 9 escapers), 60 steps, restart at 30 | **yardstick** (mesh(2) vs single card, uninterrupted, max abs dx at the end) **2.47e-4**; mesh(2) -> 1-device mesh 4.7e-5 from the mesh run; mesh -> single card 7.2e-5 (mesh) / 2.4e-4 (card); single card -> mesh 7.2e-5 (card) / 2.4e-4 (mesh): every continuation within the yardstick of both runs; escaper membership carried (1025 bound) |
+| 3 crash | a writer killed inside orbax's commit (every shard written; child `os._exit`); a replace interrupted between its renames | no checkpoint at the new path, the previous one loads, `latest_checkpoint` skips the half-written one; the committed `.next` is found by `resolve` and the next write cleans up |
+| 3 corruption | another write's array data under a checkpoint's manifest; flipped bytes in every data file | refused: sha256 per shard (same layout), set hash (re-sharded restore), by-id load; flipped bytes: `ValueError` from tensorstore's decoder before the manifest |
+| snapshots | `SnapshotWriter(sharded=True)`, 1 x 2 and 2 x 1 | every snapshot read back by id == the edge's gathered state; sp == mp |
+| 4 GPU, Plummer 2e6 | 2 A100-PCIE-40GB (cards 1,6, autocvd; shared host, functional only), galaxy preset (`dehnen_error`), eps 1e-3, dt 2e-3, 4 segments x 5 steps, a checkpoint every edge, restart at segment 2 | 1 x 2 == 2 x 1 **bitwise**; same count (2 x 1 from the 2-process checkpoint, and 1 x 2 from it): **0 elements differ**, `bitwise=True`; elastic 2 -> 1-device mesh max abs dx 9.5e-7 (rms 4.6e-10), 2 -> one card rms 1.3e-8; **yardstick** card vs mesh(2), uninterrupted: max 1.1e-6, rms 3.1e-8. Checkpoint 110.4 MB (55.2 MB per rank). Peak host RSS per process: writes 4.5-5.3 GB (each process draws the whole IC), restores 2.5-4.0 GB; device peak 0.56-0.72 GiB |
+| 4 GPU, Sgr 2.2e6 | A2's unclipped 1e8 light Sgr downsampled as MESC did (2,219,944 rows, 182,859 beyond r 80), geometric theta 0.7, eps 1.5e-3, dt 1e-3, escapers r_escape 80, same cadence | 1 x 2 == 2 x 1 **bitwise**; same count **0 elements differ**, `bitwise=True` (escapers 182,837, ledger equal); elastic 2 -> 1-device mesh max 2.3e-6 (rms 2.1e-8), 2 -> one card max 1.1e-5 (rms 2.7e-7); **yardstick** card vs mesh max 2.9e-5 (rms 8.0e-7); ledgered drift 2.7-3.9e-7, momentum 3.5-4.0e-10 everywhere. Peak host RSS: writes ~9.0-9.4 GB per process (each loads the 1e8 IC file to downsample), restores 2.6-4.0 GB |
+| 6 HoreKa (CPU smoke) | `SMOKE=1 ... --only m3_node1,m3_node4` | preflight `m3` ok; m3_node1 7/7 steps, m3_node4 4/4, chaining `continue` -> `done` |
+
+CI shards run here with the CI arguments, device counts and typecheck settings: `test_shards.py check` rc 0;
+`unit` (typecheck 1) 1478 passed / 202 skipped; `characterization` 21 passed (no new constructor-state field in it:
+no golden regenerated); `distributed-checkpoint` (new job, 4 forced devices, installs `.[dev,io]`) 16 passed in
+32.5 min (both fused cross-mode MACs; the `dehnen_error` twin is now manual, ~14 min of compile; `test_checkpoint_mesh.py` as CI runs it: peak RSS 5.3 GB, 13.7 min); bench-tooling 155
+passed. `test-distributed-multiprocess`: M2's refusal scenario now asks for `checkpoint="npz"`.
+
+**Open issues.**
+- A mesh `RunResult` still gathers the final state by id on EVERY process (`O(N)` each, M2's `host_value`): the
+  1e9 HoreKa job stubs it out; M5 needs an opt-out.
+- The elastic restore's set-hash check needs the live rows' ids, so it cannot point at WHICH old shard was corrupt
+  (the same-count restore and `load_checkpoint` can).
+- Checkpoints are synchronous (the segment edge waits for the write); orbax's async checkpointer would overlap it
+  with the next segment: decide on the HoreKa numbers.
+- A single card -> mesh restore reads the whole `.npz` on every process; fine up to a single card's N.
+
+## HH2a — `target_points` at production scale (hybrid Hermite session 2, wave 6, 2026-11-15)
+
+Session 1 (## HH) built `target_points` with a dense group x node walk. The lead's probe (galaxy 1e8 + cluster
+1e5, one A100, 2026-11-15 00:09, session 1's code) ran out of memory in `plan_target_points` for the galaxy -> stars
+direction (a 7.56 GiB request), before any step. This session replaces the walk, adds a group-local far field as an
+option, gives the back-reaction (the cluster's field at all 1e8 galaxy particles) its own memory-bounded API, and
+fixes what actually ran out of memory at 1e8 (0. below). `target_points` stays opt-in; the default path is unchanged
+(identity below).
+
+**0. The 1e8 OOM was the source upward pass, not the walk.** With the frontier walk in place the same probe failed
+the same way (7.71 GiB, 02:07, card 2, the geometric bootstrap program of `plan_target_points`). The target program
+re-ran the sources' upward sweep through `engine.prepare_upward_sweep`, which computes the node mass moments TWICE
+(once for itself, once inside `prepare_real_upward_sweep`), each as float64 prefix sums over every source (`m`,
+`m x` and their prefixes: several GB at 1e8), next to the resident eager galaxy state. Fix:
+- `_source_tables` calls `prepare_real_upward_sweep(..., centers=local_data.centers)`: the topology's locals are
+  expanded about the same COMs the sweep would compute (bitwise equal, eager and rebuilt topologies, both MACs), so
+  no mass-moment pass runs; a node's mass is its monopole `packed[:, 0]` (within 6.4e-6 relative of the float64 sums;
+  the session-1-settings accuracy is unchanged to the digit). `centers=` is a new optional argument of
+  `prepare_real_upward_sweep` (default `None`: unchanged; identity below).
+- the source multipoles carry no sentinel row any more (`jnp.concatenate` copied the whole `[nodes, 49]` array,
+  ~2.4 GB at 1.2e7 nodes); padding pairs read them clipped and are masked.
+- Compiled temporaries of the tables program at 2e5 sources on the CPU route: 789 -> 693 MiB (there the jnp M2M
+  dominates; on the GPU P2M, M2M and the COM radii are Pallas kernels). GPU compile-only stages at 2e7 sources (6.6e6 nodes, after an eager prepare that holds
+  4.96 GB): mass moments 105 MB of temporaries, the upward sweep 192 MB plus its 1.30 GB of multipoles, the COM radii
+  375 MB, the whole geometric bootstrap evaluation 1.70 GB.
+
+**1. The frontier walk** (`TargetPlan.walk="frontier"`, the default; `"dense"` is kept for comparisons). Each group
+descends the source tree from the root, breadth first, through ONE ring queue of pending (group, node) pairs
+(`queue_capacity`), `walk_chunk` pairs per `while_loop` step; when the queue holds fewer than a chunk, new groups'
+(group, root) seeds top it up, so only the groups in flight hold entries. A pair is tested once: accepted -> far;
+rejected leaf -> near; rejected internal node -> its two children are queued. Both criteria (the geometric angle
+with the separation floor; eq (16a) with the points' own f_b) are one elementwise function shared with the dense
+walk. Shapes are static: a full queue drops the pushes that do not fit, reports its peak (`TargetField.stats`) and
+`ok=False`; `TargetPlan.grown(needs, headroom, stats)` and `plan_target_points` grow it. `TargetField.needs` keeps
+its `int32 [2]` (far, near), so nornax's adapter carries it unchanged; `stats` is new: (queue peak, MAC tests,
+points served).
+
+- **Same interaction set** (gate 2): the frontier walk's far (group, node) and near (group, leaf) pair SETS equal the
+  dense walk's, pair for pair, under both criteria and both far forms (test; at N 1024 x 160 points: far 28 / 110,
+  near 861 / 779 for geometric / `dehnen_error`). Only the lists' order differs, so the scatter-add sums differ at
+  round-off (rel-L2 vs the direct sum equal to 3 digits in every row below).
+- **MAC tests per evaluation** (counted, not timed):
+
+  | sources x points (direction, criterion) | frontier | dense (groups x nodes) | ratio |
+  |---|---|---|---|
+  | 1e5 x 1e3 (galaxy -> stars, geometric, CPU, leaf 16 p4) | 26,268 | 1,507,296 | 57 |
+  | 1e5 x 1e4 (same) | 254,243 | 14,743,239 | 58 |
+  | 1e6 x 1e4 (galaxy -> stars, geometric, GPU, leaf 64 p6) | 324,335 | 37,820,103 | 117 |
+  | 1e6 x 1e4 (same, `dehnen_error` 1e-4) | 167,493 | 37,820,103 | 226 |
+  | 1e4 stars -> 1e6 galaxy points (back-reaction direction, all points through the walk, GPU, geometric) | 296,340 | 63,968,750 | 216 |
+  | same, `dehnen_error` | 63,298 | 63,968,750 | 1,011 |
+  | 2e5 galaxy points x 1e4 stars (back-reaction, all points through the walk, CPU) | 811,258 | — | — |
+  | 1e8 x 1e5 (galaxy -> stars, `dehnen_error`, GPU; nodes from the 4.68 GiB p6 multipole allocation) | 1,935,481 | 3125 x ~2.56e7 = ~8.0e10 | ~41,000 |
+
+  The frontier count is ~2x the accepted far + near pairs (each accepted or near pair costs its own test and its
+  parent's). Queue peaks: 20,036 entries at 1e6 x 1e4 geometric (160 kB), 65,606 at 1e8 x 1e5 (the back-reaction's inner walk: 1.25e6 entries, 10 MB) at 1e8 x 1e5.
+- **Compiled temporaries** of the evaluation (CPU `memory_analysis` at 1e5, GPU at 1e6): frontier 48-52 MB, dense
+  163-199 MB (CPU, 1e5) / 52-54 MB (GPU, 1e6: the walk budget shrinks its block).
+
+**2. Group local expansions** (`TargetPlan.far="local"`, opt-in; `"m2p"` stays the default). One M2L per (group,
+node) into a local expansion about the group's centre and one L2P per point, with the group radius in the criterion
+(eq (16a) two-sided, `rho_B` = the group radius at the centre distance; the geometric angle had it already). Measured
+against an fp64 direct sum at EQUAL criterion (rel-L2, the 99.9th percentile in brackets):
+
+| sources x points, criterion | `m2p` | `local` | M2L evaluations m2p / local |
+|---|---|---|---|
+| 1e6 galaxy x 1e4 stars, geometric θ 0.6 (GPU, p6) | 9.21e-5 (1.6e-4) | 9.36e-5 (1.8e-4) | 5.1e6 / 1.6e5 |
+| 1e5 x 1e3, geometric θ 0.6 (CPU, p4) | 8.59e-4 (1.3e-3) | 8.64e-4 (1.4e-3) | 4.1e5 / 1.3e4 |
+| 1e5 x 1e3, `dehnen_error` 1e-4 (CPU, p4) | 4.13e-4 (8.5e-4) | 4.58e-4 (9.7e-4) | 3.4e5 / 1.1e4 |
+| 1024 Gaussian x 32 points spread over a 2-unit box at 3-5, `dehnen_error` | 5e-6 | 6.8e-4 | — |
+| 1e3-star cluster x 1e5 galaxy points (back-reaction direction), geometric θ 0.5 (CPU, p4) | 8.8e-7 (8.8e-6) | 3.6e-3 (0.11) | 1.1e5 / 3.6e3 |
+| same, `dehnen_error` 1e-4 | 1.7e-6 (8.4e-6) | 1.9e-5 (2.5e-3) | 1.8e5 / 2.0e5 |
+
+On a compact target set (a cluster's stars) `local` gives the same accuracy for ~1/32 of the M2L work. On sparse,
+wide groups it does not: the local expansion's truncation goes as `((r_n + r_g) / d)^(p+1)` where M2P's goes as
+`(r_n / d)^(p+1)` at the same acceptance, so under the geometric angle the galaxy-point groups of the back-reaction
+direction lose three orders of magnitude (p999 11 %); under eq (16a) the two-sided bound holds per interaction but
+a wide group accepts many nodes and the bounds add up coherently (session 1's observation), and it opens 36x more
+far pairs. **Default: `m2p`** (per-point error control whatever the
+groups look like). Whether M2P binds at production scale is a timing question: the HoreKa job `hh` times `targets`
+with both far forms at 1e8 x {1e4, 1e5, 1e6}; switch the default (or let the planner pick `local` for compact
+groups) on those numbers.
+
+**3. The back-reaction at 1e8** (`jaccpot.runtime.target_back_reaction`). `plan_back_reaction(provider, topology,
+points, *, theta_mp=None, mp_order=None, r_min=0, softening=None, headroom=1.5, ...)` -> `BackReactionPlan`;
+`evaluate_back_reaction(provider, topology, points, *, plan, force_scale=None, potential=False,
+return_force_scale=False, softening=None)` -> `TargetField`; and `FusedForceProvider.target_field` dispatches a
+`BackReactionPlan` to it (3 lines in `fused_provider.py`). The split:
+- points at `|x - c| >= r_in = max(r_min, R / theta_mp, R + floor)` (c the cluster's COM = the root's expansion centre,
+  R the root's exact COM radius, floor the walk's separation floor at the points' softening) take the root
+  multipole truncated at `mp_order`, per point, `slice_size` points per `fori_loop` step: no sort, no groups, no
+  per-point lists. With the defaults (`theta_mp` = the provider's θ, `mp_order` = its p) this is exactly the target
+  walk's own root acceptance for a single point;
+- the points inside are compacted into a static capacity (`inner_capacity`, planned with headroom) and go through
+  `target_points` with a `point_mask`; an inner count above the capacity is `ok=False` with the count in `stats[2]`.
+
+Measured (CPU, 2e5 Hernquist galaxy points, a Plummer cluster of 1e4 stars, r_c 0.005, R = 0.060 after the IC's
+0.99 mass clip, leaf 16, p4, θ 0.5, the galaxy's ferrers3 eps 0.005), rel-L2 (99.9th pct) of the cluster's field at
+the points against the fp64 direct sum, i.e. against the cluster's own force there:
+
+| θ_mp | order 2 | order 4 (= p) | inner points | inner MAC tests |
+|---|---|---|---|---|
+| 0.5 (= θ, default) | 8.3e-5 (3.0e-4) | 1.4e-5 (6.0e-5) | 24 | 4,151 |
+| 0.3 | 2.6e-5 (1.6e-4) | 3.9e-6 (1.8e-5) | 128 | 16,604 |
+| 0.2 | 9.1e-6 (8.4e-5) | 2.3e-6 (1.1e-5) | 468 | 62,265 |
+| all points through `target_points` | 1.2e-6 (9.9e-6) | | 2e5 | 811,258 |
+
+The defaults are kept: 1.4e-5 of the cluster's own field is far below the galaxy step's error (the cluster's field
+at a galaxy particle is ~M_c / M_g = 1e-4 of the galaxy's, so this is ~1e-9 of the total force). On the GPU (1e6 Hernquist galaxy points around a 1e5-star cluster, R = 0.061, leaf 64, p6), rel-L2 (p999):
+
+| θ_mp | order 2 | order 4 | order 6 (= p, default) | inner points | inner MAC tests |
+|---|---|---|---|---|---|
+| 0.5 (default) | 1.2e-5 (1.3e-4) | 3.2e-6 (3.2e-5) | **2.2e-6 (1.05e-5)** | 148 | 55,555 |
+| 0.3 | 3.1e-6 (4.4e-5) | 2.0e-6 (4.5e-6) | 2.0e-6 (3.0e-6) | 750 | 257,306 |
+| 0.2 | 2.1e-6 (1.1e-5) | 2.2e-6 (2.9e-6) | 2.1e-6 (2.9e-6) | 2,530 | 536,574 |
+| all 1e6 points through `target_points` | | | 2.1e-6 (3.1e-6) | 1e6 | 2,442,278 |
+
+The default is within 7.4e-7 of the full evaluation; its compiled temporaries are 186 MB (the order-6 M2P of one
+32,768-point slice; 19 MB at order 2), independent of the number of points.
+
+**The call change for nornax** (`FusedHybridForce.prepare`, `nornax/adapters/jaccpot_hybrid.py`; HH2b / the lead
+apply it, nornax was not edited here). Two parts:
+
+1. *Plan galaxy -> stars after dropping the eager topology.* At 1e8 the eager prepare's state (~25 GB on an A100;
+   4.96 GB at 2e7) left no room for the target program's order-6 source multipoles (a 4.68 GiB request, 03:45,
+   card 2, with fix 0. in place). `TargetSources(positions, masses, force_scale)` goes where a topology goes in
+   `plan_target_points` / `bootstrap_target_force_scale`: each planning round rebuilds in its own program, as a step
+   does (`plan_target_points_from_sources` is the same as a function). The plan equals the eager topology's (test).
+2. *The back-reaction plan* is `plan_back_reaction`.
+
+```python
+         f_b_g = None
+         if gal.scale_carry:
+             _, f_b_g = gal.accelerations(topo, force_scale=True)
++        del topo
++        gal.engine.clear_prepared_state_cache()
++        from jaccpot.runtime.target_points import (
++            TargetSources, bootstrap_target_force_scale, plan_target_points)
++        sources = TargetSources(jnp.asarray(xg), jnp.asarray(mg), f_b_g)
+         xc_w = jnp.asarray(xc, jnp.asarray(xg).dtype)
+-        plan_c = gal.plan_targets(topo, xc_w, group_size=group_size, headroom=headroom)
++        plan_c = plan_target_points(gal, sources, xc_w, group_size=group_size, headroom=headroom)
+         f_b_c = None
+         if gal.scale_carry:
+-            from jaccpot.runtime.target_points import bootstrap_target_force_scale
+-
+-            f_b_c, _ = bootstrap_target_force_scale(gal, topo, xc_w, plan=plan_c)
+-        del topo
++            f_b_c, _ = bootstrap_target_force_scale(gal, sources, xc_w, plan=plan_c)
+         ...
+-            plan_g = clu.plan_targets(
++            from jaccpot.runtime.target_back_reaction import plan_back_reaction
++
++            plan_g = plan_back_reaction(
++                clu,
+                 ctopo,
+                 jnp.asarray(xg),
+                 group_size=group_size,
+                 headroom=headroom,
+                 softening=float(gal.engine.softening),
+             )
+```
+
+`slow_accelerations` and `energy` are unchanged: `self.cluster.target_field(ctopo, xg, self.galaxy_plan,
+softening=...)` dispatches the `BackReactionPlan`, and the result is a `TargetField` with `needs` `int32 [2]`.
+`galaxy_plan`'s type changes from `TargetPlan` to `BackReactionPlan` (both frozen, hashable). The GPU gates and nornax's
+`tests/integration/test_jaccpot_hybrid.py` (4/4, CPU) ran through exactly this `prepare`
+(`hh2a/scripts/adapter_patch.py` replaces `FusedHybridForce.prepare`; nornax unchanged).
+
+**Gates.**
+- *Accuracy vs fp64 direct, equal settings to session 1* (4000 Gaussian sources, 700 points, leaf 16, p4, ferrers3
+  eps 0.01, CPU route), frontier walk: geometric θ 0.6 **2.999e-4** (inside 1.6e-5, clump 8.6e-4, far 4.8e-6,
+  coincident 2.9e-5), `dehnen_error` 1e-4 **4.010e-5** (2.5e-5 / 9.4e-5 / 4.8e-6 / 2.0e-5): session 1's 3.0e-4 /
+  4.0e-5, slice for slice.
+- *At scale* (the HH IC: Hernquist galaxy, Plummer cluster of r_c 0.005, M_c 1e-4 at R = 1; galaxy eps 0.005):
+  rel-L2 (99.9th percentile) of the field at the points against an fp64 direct sum (a 1e3-2e3 point subsample of
+the targets; for the back-reaction direction 2e3 random galaxy points plus the 1e3 nearest the cluster), the frontier
+walk; `needs` = far / near pairs:
+
+  | where | direction | sources x points | criterion | far | rel-L2 (p999) | needs | MAC tests | queue peak |
+  |---|---|---|---|---|---|---|---|---|
+  | CPU, leaf 16 p4 | galaxy -> stars | 1e5 x 1e3 | geometric 0.6 | m2p | 8.59e-4 (1.31e-3) | 12,904 / 246 | 26,268 | 2,112 |
+  | | | | | local | 8.64e-4 (1.38e-3) | same | same | same |
+  | | | | `dehnen_error` 1e-4 | m2p | 4.13e-4 (8.45e-4) | 10,678 / 503 | 22,330 | 1,772 |
+  | | | | | local | 4.58e-4 (9.66e-4) | 10,671 / 528 | 22,366 | 1,812 |
+  | | | 1e5 x 1e4 | geometric 0.6 | m2p | 8.09e-4 (1.36e-3) | 125,025 / 2,253 | 254,243 | 20,548 |
+  | | | | `dehnen_error` 1e-4 | m2p | 3.93e-4 (8.23e-4) | 102,920 / 4,490 | 214,507 | 17,010 |
+  | | cluster -> galaxy points | 1e3 x 1e5 | geometric 0.5 | m2p | 8.75e-7 (8.76e-6) | 3,588 / 47,438 | 99,313 | 14,860 |
+  | | | | `dehnen_error` 1e-4 | m2p | 1.72e-6 (8.42e-6) | 5,631 / 4,467 | 17,097 | 1,640 |
+  | GPU, leaf 64 p6 | galaxy -> stars | 1e6 x 1e4 | geometric 0.6 | m2p | 9.21e-5 (1.62e-4) | 159,526 / 2,798 | 324,335 | 20,036 |
+  | | | | | local | 9.36e-5 (1.84e-4) | same | same | same |
+  | | | | `dehnen_error` 1e-4 | m2p | 1.61e-4 (3.15e-4) | 81,373 / 2,530 | 167,493 | 10,116 |
+  | | | | | local | 1.36e-4 (3.39e-4) | 82,458 / 2,595 | 169,793 | 11,160 |
+  | | cluster -> galaxy points | 1e4 x 1e6 | geometric 0.5 | m2p | 1.81e-6 (1.57e-6) | 36,839 / 126,712 | 296,340 | 10,490 |
+  | | | | | local | 3.29e-4 (1.51e-2) | same | same | same |
+  | | | | `dehnen_error` 1e-4 | m2p | 1.78e-6 (2.60e-6) | 35,255 / 11,977 | 63,298 | 1,982 |
+  | | | | | local | 5.56e-5 (2.83e-3) | 380,615 / 203,141 | 1,136,804 | 18,734 |
+
+  The dense walk gave the same needs and the same rel-L2 to 3 digits in every row where it ran (1e5 x 1e3 and 1e6 x
+  1e4, both directions). The galaxy -> stars errors are at the criterion's tolerance for these settings; the
+  back-reaction direction's are far below it. 
+- *Moving points recompile nothing:* one trace for three point sets in every row above and in the tests (both
+  walks, both far forms, the back-reaction).
+- *GPU at 1e8 + 1e5* (gate 4): the lead's probe script with the two-part `prepare` (`hh2a/scripts/probe_1e8_hh2a.py`; Hernquist galaxy 1e8 under
+  `dehnen_error` 1e-4, leaf 64, p6, ferrers3 eps 0.005; Plummer cluster 1e5, geometric θ 0.5; one A100, contended:
+  walls are not timings). Five attempts, each fixing what the previous one found:
+
+  | attempt | where it stopped | fix |
+  |---|---|---|
+  | lead, session 1's code | galaxy -> stars plan, 7.56 GiB | — |
+  | 1 (frontier walk) | same place, 7.71 GiB | fix 0. (no mass-moment passes, no multipole copy) |
+  | 2 | same place, 4.68 GiB (the p6 source multipoles next to the ~25 GB eager topology) | `TargetSources` planning |
+  | 3 | the back-reaction plan did not converge in 8 rounds (queue doubled from 8192 toward 1.25e6) | queue x8 per re-plan, 12 rounds |
+  | 4, 5 | both directions evaluated; then nornax's `initial_state` (one program: the galaxy step + both directions + the Hermite start) | below |
+
+  Attempt 5 (21:16-21:35, card 7), per stage:
+  - `prepare` (the eager galaxy prepare, both plans, the cluster prepare): device peak **27.05 GB** (the eager
+    prepare's own; 5.6 GB in use after it);
+  - galaxy -> stars (`step_with_targets` at 1e8 x 1e5): ok, needs far 929,318 / near 39,985, queue peak 65,606,
+    **1,935,481 MAC tests**; the device peak did not move;
+  - back-reaction over all 1e8 galaxy points: ok, 15,029 inner points (the walk), needs far 354,415 / near 3,662,745
+    (galaxy points inside the galaxy softening's reach of the cluster core take its stars directly: the kernel is
+    not Newtonian there), queue peak 1,247,250, 8,034,076 MAC tests; the device peak did not move;
+  - accuracy against an fp64 direct sum on the device: galaxy -> stars rel-L2 **2.80e-4** (p999 4.46e-4; 512 stars
+    against all 1e8 galaxy particles), back-reaction rel-L2 **3.15e-6** (p999 6.41e-6; 8,000 galaxy points, half of
+    them the nearest to the cluster).
+  - Compile-only memory of the programs at 1e8 + 1e5 (`hh2a/scripts/mem_1e8.py`, card 7, after the same prepare):
+
+    | program | temporaries | arguments | outputs |
+    |---|---|---|---|
+    | the galaxy provider's `step` | 14.39 GiB | 1.86 GiB | 1.12 GiB |
+    | `step_with_targets` (galaxy -> 1e5 stars) | 14.39 GiB (+5 KB) | 1.86 GiB | 1.12 GiB |
+    | the back-reaction alone (cluster rebuild + 1e8 points) | 0.20 GiB | 1.12 GiB | 1.12 GiB |
+    | nornax `slow_accelerations` (both directions, summed) | 18.00 GiB | 1.87 GiB | 1.49 GiB |
+    | nornax `initial_state` | 15.39 GiB | 2.99 GiB | 4.11 GiB |
+
+    The target evaluations fit inside the galaxy step's own peak; composing both directions in one program costs
+    +3.6 GiB of temporaries (the back-reaction's 1e8-row outputs live beside the step's).
+  - Attempt 5 then stopped in `initial_state`: a 15.39 GiB block was not available. XLA's rematerialisation log:
+    the program needs 27.12 GiB (28.07 before rematerialisation) against a limit of 25.51 GiB on that card at that
+    moment (a shared card, and a BFC pool fragmented by the eager prepare's 27 GB peak in the same process).
+    The limit is not fragmentation (the async allocator gave the same 25.51 GiB): it is JAX's default
+    `XLA_PYTHON_CLIENT_MEM_FRACTION` of 0.75 (a 30 GiB pool, minus what is resident). The production benches set
+    0.95 (`bench/slurm/*`); the lead's probe and attempts 1-6 did not.
+  - **Attempt 7 (0.95, 23:50-00:16, card 7): PASS through the nornax scheme.** `initial_state` ok, the energy ledger
+    ok, one full hybrid slow step (dt 1e-3, n_sub 16): both verdicts ok, dE/E -2.52e-9, |dP| <= 4.9e-12, the
+    cluster's internal energy moved 2.4e-5 of W_cc; **device peak 27.76 GB for the whole run** (the eager prepare
+    alone: 27.05 GB). Accuracy as attempt 5 (2.80e-4 / 3.12e-6). (Its second segment ran out because the probe kept
+    the initial state beside the new one, 12 GB resident at 1e8.)
+  - **Attempt 8 (0.95, the initial state released, 00:17-00:45, card 7): PASS, two hybrid slow steps**, rc 0: both
+    verdicts ok in both segments, dE/E -2.52e-9 / -4.69e-9, |dP| <= 9.8e-12, the cluster's internal energy -4.6e-5 of
+    W_cc after two steps; **device peak 27.75 GB for the whole run** (the eager prepare 27.05 GB; 7.6 GB resident
+    between steps). The hybrid additions at 1e8 galaxy + 1e5 cluster fit on the same A100 next to the galaxy, with
+    0.7 GB above the galaxy's own prepare peak (`hh2a/runs/probe_1e8_1e5.json`).
+- *GPU at 1e6 + 1e4 through the nornax scheme* (session 1's gate config, 100 slow steps): card 6, 100 slow steps (dt 1e-3, n_sub 16; the galaxy preset under `dehnen_error`,
+  leaf 64, p6; the cluster eps_c = r_c / 20), through the two-part `prepare` above: verdicts ok in every segment,
+  dE/E 1.94e-9 / 7.09e-9 / 8.98e-9 / -1.64e-9 per segment (session 1: 1.94e-9 / 7.09e-9 / 8.99e-9 / -1.65e-9),
+  |dP| <= 1.3e-10, the cluster's internal energy within ±0.61 % of W_cc (session 1 the same), device peak **1.01 GiB**
+  (session 1's). Plans: stars far 123,136 / near 3,840 (frontier, queue 20,480); the back-reaction's inner
+  `target_points` holds 1,024 of the 1e6 galaxy points (`hh2a/runs/gpu_functional_1e6_1e4.json`).
+- *Identity:* `w6-main-cpu` (main 122b2228) vs `hh2a-tip-cpu`: **PASS 36/36** (`hh2a-tip-cpu` at 4daea585, and `hh2a-tip2-cpu` at 991a9f1b after the `prepare_real_upward_sweep(centers=)` change)
+- *CI:* `integration-strict-targets` as CI runs it (coverage, `-n 2`, typecheck 0): 26 passed / 2 skipped in 8.7 min
+  (cap 25), peak RSS 3.45 GB; top-level `tests/unit` guards with typecheck=1 pass; `test_shards.py check` rc 0.
+
+**HoreKa** (prepared, not run): bundle job `hh` (`bench/slurm/h0/jobs/hh.sh` ->
+`bench/slurm/hh/target_points_timing.sbatch` -> `bench/target_points_timing.py`), 17 rows, ~1.5-2 h, limit 3 h, one
+node: `step_<mac>_1e8` (the base), `targets_<mac>_<far>_1e8_{1e4,1e5,1e6}`, `back_<far>_1e8_1e5`,
+`backfull_1e7_1e5`; the summary prints each target row's cost over the step and the device peak. Submit with the
+bundle (`bash bench/slurm/h0/submit_all.sh --only hh`, or the default set). CPU smoke: `SMOKE=1 ... --only hh`
+passes on the development machine (preflight entry 295 s, the job's 5 smoke rows 473 s;
+  `SMOKE=1 H0_LOCAL_ENV=<env> H0_PREFLIGHT_ONLY=hh bash bench/slurm/h0/submit_all.sh --only hh`).
+
+**Left on #302 (stays open):** gradients through the target walk; `dehnen_theta`; `mac_force_scale_floor` on the
+points; the solver facade's `target_points=` (a frozen-surface change, not cheap: not done); the mesh. Done now: the
+frontier walk (was the last bullet).
+
+## HH3a — many clusters at production scale: the grouped back-reaction (hybrid Hermite session 3, wave 7, 2026-11-21)
+
+HH2a's back-reaction (`plan_back_reaction`) takes ONE compact source set: the root multipole about the global COM
+beyond `r_in = max(R / theta_mp, R + floor)`, the target walk inside. nornax's `FusedClustersForce` puts K clusters
+all over the galaxy into one star tree, so that root's `R` spans the galaxy and every galaxy point is "inner": the
+plain target walk over all N galaxy points, which does not fit 1e8 (session 1: ~10-11 GB of per-point transients for
+ONE cluster). This session extends the plan to K source groups, adds a public inactive-point mask, and lets
+`TargetSources` describe a live-row rebuild. All of it is opt-in or new API: the default path is program-identical
+(identity below), and a root plan (`groups=None`) is HH2a's program.
+
+### The API (`jaccpot/runtime/target_back_reaction.py`, `target_points.py`, `fused_provider.py`)
+
+- **`SourceGroups(positions [K, M, 3], masses [K, M])`**: the topology's particles laid out by group (a zero mass is
+  an empty slot). `plan_back_reaction(..., groups=SourceGroups)` returns a `BackReactionPlan` with
+  `num_groups = K`; `evaluate_back_reaction(..., groups=)` and `provider.target_field(..., groups=)` take the same
+  groups (traced). A mismatch is refused (`ValueError`), a root plan refuses groups, a plain `TargetPlan` too.
+- **Per group** `k` (`_group_tables`, one traced pass): the COM `c_k`, the exact radius `R_k` (the farthest member),
+  `r_in_k = max(R_k / theta_mp, R_k + floor, r_min)`, and the multipole about `c_k` by a direct P2M over the members
+  (`p2m_real_direct`, the lane's real basis), truncated at `mp_order`. A group without mass (a dissolved cluster)
+  gets `r_in = 0` and a zero multipole: it contributes nothing and has no inner region.
+- **Outer points** (outside EVERY `r_in_k`): the sum of the K multipoles, M2P per (point, group) with the root
+  path's operators (`m2l_rot_scale_real_batch` + L2P at zero offset), `slice_size` points per `fori_loop` step and,
+  inside, a `scan` over chunks of `group_chunk` groups (`slice_size x group_chunk` pairs per batch; default 8).
+- **Inner points** (inside ANY `r_in_k`): the whole star tree through the target walk at a static capacity (as
+  HH2a), so they get every group's field at the walk's accuracy and no group is counted twice.
+- **`point_mask`** (`plan_back_reaction`, `evaluate_back_reaction`, `provider.target_field`; `evaluate_target_points`
+  had it): inactive points get zeros and take no part in the inner walk's groups (they are compacted out before the
+  walk), so they change no active point's field, bitwise (test below). It replaces nornax's private
+  `target_points._morton_order` read for a capacity reserve's free rows.
+- **`BackReactionPlan.grown(needs, headroom, stats)`**: the inner walk grown from its needs and, from `stats[2]`,
+  an inner count above the capacity (nornax's segment retry calls `.grown` on every plan).
+- **`TargetSources(..., bounds=, num_valid=)`**: the planning rebuild of a capacity-padded source array
+  (`provider.rebuild(bounds=, num_valid=)`), so a live-row topology (an escaper split, a reserve) plans from sources
+  too, without an eager topology resident.
+- `fused_provider.py`: `target_field` forwards `point_mask=` and `groups=` (~20 lines; not HH3a's file, no program
+  change for existing calls).
+
+**A convention to know** (unchanged, the walk's and HH2a's too): an order-`q` M2L gives the FORCE from the
+multipoles up to `q - 1` (the potential up to `q`). `mp_order = 1` and `2` give the same force (the dipole about the
+COM is zero).
+
+### Order and radii: measured (gate 1)
+
+Against an fp64 direct sum of the K clusters' field (the points' softening `eps_g` 0.005, the engine's kernel) at a
+galaxy of 1e6 points (Hernquist, `a = 1`), a reference subsample of ~4500-6500 points split by region (inside a
+cluster's `r_in`, 1-3 `r_in`, farther). Clusters: Plummer `r_c` 0.005, `M_c` 1e-4 each, at log-uniform radii 0.3-10
+(K = 1: at R = 1, M = 1e5, HH2a's GPU configuration). Star tree: geometric theta 0.5, leaf 64, p6; GPU (contended,
+accuracy only). Rows `mn-scratch/hh3a/runs/gate1_1e6.jsonl`.
+
+| K x M | plan | theta_mp / order | rel-L2 | p99.9 | inside / near / far rel-L2 | inner points | temporaries |
+|---|---|---|---|---|---|---|---|
+| 1 x 1e5 | full `target_points` | - | 1.57e-6 | 3.0e-6 | 1.6e-6 / 1.1e-6 / 2.0e-7 | 1e6 | - |
+| 1 x 1e5 | root (HH2a) | 0.5 / 6 | 1.75e-6 | 8.3e-6 | 1.6e-6 / 2.8e-6 / 1.7e-7 | 146 | 186 MB |
+| 1 x 1e5 | grouped | 0.5 / 6 | 1.76e-6 | 8.3e-6 | 1.6e-6 / 2.8e-6 / 1.6e-7 | 146 | 186 MB |
+| 1 x 1e5 | grouped | 0.3 / 4 | 1.56e-6 | 4.0e-6 | 1.6e-6 / 1.4e-6 / 1.9e-7 | 688 | 54 MB |
+| 10 x 1e4 | full `target_points` | - | 1.19e-5 | 4.8e-3 | 9.9e-6 / 4.0e-5 / 5.9e-4 | 1e6 | - |
+| 10 x 1e4 | grouped | 0.5 / 6 | 9.77e-6 | 7.4e-5 | 9.8e-6 / 1.0e-5 / 2.6e-7 | 1,651 | 1.31 GB |
+| 10 x 1e4 | grouped | 0.5 / 4 | 1.01e-5 | 1.0e-4 | 9.8e-6 / 4.9e-5 / 5.9e-7 | 1,651 | 0.52 GB |
+| 10 x 1e4 | grouped | 0.3 / 4 | 5.91e-6 | 5.5e-5 | 5.8e-6 / 1.7e-5 / 5.9e-7 | 7,404 | 0.52 GB |
+| 150 x 1e3 | full `target_points` | - | 9.82e-6 | 1.3e-3 | 7.1e-6 / 1.7e-4 / 1.8e-4 | 1e6 | - |
+| 150 x 1e3 | grouped | 0.5 / 6 | 7.62e-6 | 2.0e-4 | 7.6e-6 / 2.7e-5 / 1.4e-7 | 27,687 | 1.31 GB |
+| 150 x 1e3 | grouped | 0.5 / 4 | 8.77e-6 | 5.1e-4 | 7.6e-6 / 1.2e-4 / 4.3e-7 | 27,687 | 0.52 GB |
+| 150 x 1e3 | grouped | 0.3 / 4 | 7.97e-6 | 7.5e-4 | 7.2e-6 / 9.8e-5 / 4.3e-7 | 100,479 | 0.52 GB |
+
+- **K = 1 at equal settings is HH2a's number** (grouped == root to 1e-8; HH2a measured 2.2e-6 at 1e6 x 1e5).
+- **K = 10 and 150 are better than the full target walk at the same criterion**, everywhere: one multipole per
+  cluster at `r >= R_k / 0.5` with p6 beats the walk's per-group acceptance far away (far: 2.6e-7 vs 5.9e-4). What
+  remains is the inner walk's own error (inside-region rel-L2 = the full walk's).
+- **The defaults stay HH2a's** (`theta_mp` = the provider's theta, `mp_order` = its order): the gate's "equal
+  settings", the best p99.9 at K = 150, and the smallest inner set. `theta_mp` 0.3 with order 4 is the option
+  that halves the outer M2P cost (the temporaries above are one `slice_size x group_chunk` batch) at K <= 10.
+- **The inner set at 1e8 is set by the clusters' tails and the galaxy density there**: `R_k` is the FARTHEST member
+  (a Plummer realisation reaches ~12 r_c). Compile-only (CPU compile of the 1e8-point program, HH3a gate-4 IC:
+  `r_c` 0.012): 150 x 1e3 at theta_mp 0.5 / p6 -> 22 % of the galaxy inner (capacity 3.3e7), 12.9 GiB of
+  temporaries; at 0.3 / q4 -> 35 % (5.2e7), 17.7 GiB; 10 x 1e4 at 0.3 / q4 -> 6.4 GiB. After the first stripping
+  edge `R_k <= 2 r_J` shrinks it. A core / tail split (tail stars as monopoles) is the next lever if it binds
+  (open issue).
+
+### Tests, identity, CI
+
+- `tests/integration/strict/test_target_points.py` (shard `integration-strict-targets`), new:
+  `test_grouped_back_reaction_matches_a_direct_sum` (K = 5 with empty slots and one dissolved cluster: near the
+  clusters within the geometric tolerance, elsewhere < 1e-4; the root plan leaves > 10x more inner points),
+  `test_a_point_mask_leaves_the_active_points_bitwise` (grouped and root: the masked evaluation equals the active
+  points' own, bit for bit), `test_grouped_plans_refuse_mismatched_groups_and_grow` (the refusals; an inner overflow
+  reported and grown away by `BackReactionPlan.grown`), `test_target_sources_take_the_live_rows`. CI-like run
+  (coverage, `-n 2`): 32 passed / 3 skipped, 6:56 against the 25-min cap, peak RSS 3.9 GB; with
+  `JACCPOT_RUNTIME_TYPECHECK=1` the new and the back-reaction tests pass. `test_shards.py check` rc 0.
+- **Identity `w7-main-cpu` vs `hh3a-tip-cpu`: PASS 36/36.** The target programs change only by the new optional
+  arguments (a root plan without a mask is HH2a's arithmetic; nornax's K = 1 test is bitwise against
+  `FusedHybridForce`).
+- PR CI (#525): 46/46.
+
+### GPU: the clusters at 1e8 next to the galaxy (gate 4; nornax's `FusedClustersForce`, one A100, contended)
+
+HH2b's gate-5 setup (galaxy preset `dehnen_error` 1e-4, leaf 64, p6, `eps_g` 0.005 ferrers3; Plummer clusters
+`r_c` 0.012, `M_c` 1e-4; `coupling="fmm"`; Hermite 4, `n_sub` 16), `XLA_PYTHON_CLIENT_MEM_FRACTION=0.95` and
+**`XLA_PYTHON_CLIENT_ALLOCATOR=cuda_async`**. Script `mn-scratch/hh3a/scripts/gate4.py`, rows `runs/g4_*.json`.
+
+| run | stripped | verdicts | dE/E with ledger | \|dP\| | back-reaction vs fp64 (rel-L2 / p99.9) | device peak |
+|---|---|---|---|---|---|---|
+| 1e6 + 10 x 1e4, 4 edges x 25 steps (HH2b's IC) | 988 / 70 / 52 / 27 (== HH2b, edge for edge) | ok | <= 4.4e-8 | <= 5.7e-9 | 3.9e-6 / 1.2e-4 | 1.85 GB (HH2b 2.05) |
+| 1e8 + 10 x 1e4, 2 edges x 2 steps, reserve 4096 | 1329 / 32 | ok | -7.6e-9 / 2.3e-8 | <= 1.8e-10 | 1.9e-6 / 2.7e-4 (inner 5.7e6 of 1e8) | prepare 31.5 GB, steps / edges 36.4 GB |
+| 1e8 + 150 x 1e3, 2 edges x 2 steps, reserve 8192 (radii 0.3-10) | 1180 / 48 | ok | -4.5e-9 / 9.4e-9 | <= 4.0e-10 | 1.9e-5 / 1.3e-3 (inner 2.07e7 of 1e8) | prepare 31.5 GB, steps / edges **39.15 GB** |
+
+- **The allocator matters at 1e8.** After the reserve prepare's 31.5-31.8 GB peak, the slow program's single
+  17.7-19.5 GiB temp allocation failed in JAX's BFC pool, preallocated or not (fragmentation: 4.5 GB resident of
+  38), and passed with `cuda_async` (`TF_GPU_ALLOCATOR` is TensorFlow's variable; JAX ignores it). Job `hh3` sets
+  it. Two script bugs on the way: a jitted closure over the 1e8 arrays (~3 GB of executable constants: the CUBIN
+  failed to load), and a module-level reference to the initial state (HH2a's lesson).
+- The resident memory during the stripping segments (13.9 GB) is the galaxy's state twice: `run_segments` keeps a
+  segment's start beside its end for the needs-driven retry. The galaxy's own lane at 1e8 peaked at 27.75 GB
+  (HH2a, one cluster, no reserve).
+- **150 x 1e3 at 1e8 fits with ~1.6 GB to spare** (the 0.95 pool is 40.8 GB): 21 % of the galaxy is inner (the
+  clusters' tails, the galaxy's density at r 0.3-1), the inner walk's lists (far 3.6e8, near 1.2e7 capacity) and the
+  segment's two states. Levers if a production run needs room: a core / tail split of each cluster (the tail as
+  monopoles, a smaller `R_k`); `run_segments` without the second state (re-run from a checkpoint instead); a smaller
+  inner `headroom`. The back-reaction's error at 150 x 1e3 is the inner walk's at the geometric theta 0.5 (gate 1).
+
+### HoreKa (prepared, not run)
+
+Job `hh3` (`bash bench/slurm/h0/submit_all.sh --only hh3`; 1 node, 4:00, ~2.5 node-hours; default set): rows of
+`bench/slurm/hh/hybrid_clusters_timing.sbatch` -- `galaxy_1e8` (the base), `slow_1e8_K10_1e4_{fmm,none}`,
+`slow_1e8_K150_1e3_{fmm,none}`, `back_1e8_K{10_1e4,150_1e3}`, `coupling_1e6_K150_{1e3,1e4}`; per row ms (min /
+median of 3), compile temporaries and the device peak. nornax comes from `src/nornax-hh3` at
+`pins.env H0_NORNAX_HH3_COMMIT` (a worktree beside the bundle's nornax; bump it to the nornax PR's merge). The
+preflight has an `hh3` entry. CPU smoke `SMOKE=1 --only hh3`: preflight entry 281 s, job 417 s, failed none.
+
+### Open
+
+1. The memory headroom at 1e8 + 150 x 1e3 (above); the HoreKa rows decide whether the outer M2P (`N x K` pairs at
+   p6) or the inner walk dominates the slow step, and whether `theta_mp` 0.3 / order 4 is the better default.
+2. `coupling="fmm"` costs `O(K M^2)` (every own pair is a near pair at `eps_g >> r_c`, subtracted exactly); a
+   grouped coupling (the other clusters' multipoles) if HoreKa shows it binds.
+3. The nornax pin moves to this PR's merge commit (nornax PR).
+
+## HH3b — the clusters inside `ProductionRunner`, with M3 checkpoints (hybrid Hermite session 3, wave 7, 2026-11-21)
+
+nornax `docs/hybrid_hermite.md` section 12 item 1 (now its section 13). Branch `hh3/runner-clusters` in jaccpot and
+nornax (from main 5fc168a0 / 8c5b4a7). Record: `mn-scratch/hh3b/` (`STATUS.md`, `REPORT.md`, `DESIGN.md`, scripts and
+runs).
+
+### The runner seam: a CARRIED scheme
+I1's `SplitStepScheme` cuts one step of the runner's own scan at its force evaluation, so the carry stays the runner's
+`[N, 2, 3]`. The direct-sum clusters need a second carried block (the `[K, M]` clusters with their internal
+derivatives, the slow acceleration at the stars, dwell counters, star ids, `n_live`, `galaxy_star_id`, the energy
+ledger, the slow force's verdicts and f_b) and a second force (`target_points`), and their segment program is nornax's
+`cluster_rollout`. So the seam is one level up:
+
+- **`jaccpot.scheme.CarriedScheme`** (structural; marker `carried = True`; `check_scheme` checks its 15 members):
+  `start`, `segment(carry, dt, steps)`, `verdict(carry) -> reasons`, `replanned(start, failed)`,
+  `edge(carry, index=, escapers_due=, energy=) -> (carry, info)`, `describe`, `moments`, `energy`, `galaxy`,
+  `fingerprint_arrays`, `escaper_split`, `checkpoint(carry) -> (arrays, meta)`, `restore(arrays, meta, ...)`, `key`,
+  `record`. Every method is eager; the carry is opaque to jaccpot. jaccpot does not import nornax.
+- **`ProductionRunner(solver, scheme=<carried>, escapers=...)`** dispatches `run` and `save_restart` to
+  `jaccpot.carried` (`run_carried`, `save_carried`). The runner keeps THE LOOP: segment lengths (`segment_lengths`),
+  the retry loop (a failed verdict re-plans the segment's start to what it needed and reruns it, up to the scheme's
+  `max_retries`; the reasons are recorded in `edge.plan["replans"]` -- galaxy caps (walk/tree), the stars' field, the
+  back-reaction, the star tree, the coupling, and at an edge the RESERVE), the edges (membership checks and transfers
+  through `scheme.edge`; the escaper check every `EscaperPolicy.every`-th edge), the diagnostics rows, callbacks,
+  restart files, the fingerprint and the bitwise check. A `SegmentEdge`/`RunResult` gains `carried` (default `None`):
+  the carry, valid during the callback; `state`/`masses`/`self_acceleration` are the galaxy's rows in the caller's
+  order.
+- **Refused** on that path: the multi-GPU mode (`check_mesh_scheme`: cluster ownership by COM, the back-reaction's
+  multipole broadcast and the stripped stars' mesh rows are nornax section 12 item 2), an external field, the in-scan
+  `step_callback`, `force_params`/`external_params`, `potential_energy` (the scheme's energy is in the rows), the
+  gradient mode (any scheme). `SegmentConfig.domain_guard` is not run on this path.
+- **Default path unchanged**: `scheme=None` / a `SplitStepScheme` take the old code. Identity `w7-main-cpu` vs
+  `hh3b-tip-cpu`: **PASS 36/36**.
+
+### nornax's side: `ClustersRunnerScheme` (`nornax/adapters/jaccpot_runner.py`)
+- **The same programs as `run_segments`**: a segment is `jit(cluster_rollout)`; an edge runs the stripping candidates,
+  a reserve growth (`grow_state`, transfer, ONE re-plan at the post-transfer state), the transfer, the refresh and a
+  refresh re-plan in `run_segments`' order with the same jitted functions. The runner's force evaluation is
+  `FusedClustersForce`'s slow accelerations (galaxy step + targets), with the tree over the first `n_live` rows
+  (`split_rebuild`'s cut: the escapers' `StepParams.live` mechanism).
+- **One live-row mechanism for escapers and stripped stars.** Galaxy rows are `[tree rows (n_live) | free rows |
+  escapers]`. A stripped star fills row `n_live` (HH2b's `transfer`, unchanged): a tree row past the galaxy's, like a
+  returning escaper. A row past `n_live` with mass is an escaper: it moves on the tree rows' monopole and pulls every
+  tree row back (jaccpot.escapers' Hamiltonian, `EscaperCoupledForce`, used only while there are escapers); without
+  mass it is free. An escaper check re-orders the rows `tree | free | escapers` (a stable permutation; the host keeps
+  each row's caller row, f_b is permuted with its row); a reserve growth appends free rows and moves the escapers back
+  to the tail. Stars and escapers do not interact: `H = K + W_tree + W_gc + W_cc + W_cc_inter + W_c`.
+  - **The ledgers.** A transfer adds its exact pair jump (HH2b) and, with escapers present, the exact change of `W_c`
+    as the star joins the tree rows the escapers' monopole holds (found by gate 3: without it the ledgered drift was
+    -1.1e-5, the measured strip jump -4.3e-5 against a ledger of 4.5e-7). An escaper change adds its measured jump
+    (two energy evaluations, the runner's escaper convention).
+- **Diagnostics rows** (only on a carried run; the default rows are unchanged): the runner's moments and energy
+  (`potential_self = W_gg + W_gc + W_cc + W_cc_inter`, `couple = W_c`) plus `n_live`, `n_stripped`, `bound_mass[K]`,
+  `strip_transfers`, `strip_jump`, `strip_jump_measured` (the scheme's `measure_jumps=True`), `strip_ledger`,
+  `dissolved`, `reserve`, `W_gg`, `W_gc`, `W_cc`, `W_cc_inter`, `energy_ledgered = E - strip_ledger - escaper ledger`
+  and its drift; with escapers the ESC columns (`n_escapers`, `escaper_transfers`, `escaper_jump`, `escaper_ledger`,
+  `potential_couple`, `kinetic_escapers`).
+
+### Checkpoints (M3)
+- **Formats.** `save_restart(path)` (and `SegmentConfig.restart_every`): a path ending in `.npz` writes the runner's
+  `.npz` (arrays + the `meta` JSON, atomic rename); any other path writes an **orbax checkpoint directory** on one card
+  (`jaccpot.checkpoint.write_checkpoint`: the same arrays and `meta` plus the manifest's sha256 per array). Either is
+  continued with `run(restart_from=path)`; `is_checkpoint` decides. A built-in run's file is refused by a carried
+  runner and vice versa; old (pre-HH3b) checkpoints of cluster-free runs load unchanged (their path is untouched).
+- **What they hold.** Every leaf of the `ClusterHybridState` as named arrays (`encode_tree`: NamedTuples / tuples /
+  `None` / arrays, dtypes and weak types kept): galaxy rows, `n_live`, `galaxy_star_id`, the cluster block with its
+  internal derivatives, the stars' slow acceleration, dwell, star ids, the ledger, the slow force's aux (verdicts,
+  needs, f_b of galaxy and stars), time; the row order. `meta`: counters, baselines, both ledgers, the scheme's record
+  (policy, options, Hermite order, internal force) also in the fingerprint, the escaper policy, and the slow force's
+  **static plan** (the target plans, each provider's template shapes and compile-key digests, the reserve) with the
+  **trace-time state** of its engines (`jaccpot.carried.trace_state`: validated walk caps, leaf capacities, depth
+  bounds, the level registry) taken when the force was made.
+- **Bitwise restarts.** Every program of a force runs inside `pinned_trace_state(engines, record)`, so it traces
+  against exactly that state in the run that wrote the restart and in the process that continues it, and leaves
+  nothing behind. A restore re-prepares the force at the restart's positions for its STRUCTURE, installs the recorded
+  plans and template shapes (`provider_with_record`), and compares the providers' digests: a mismatch is reported
+  (`restored["mismatches"]`, a warning), never silent. Prepares and re-plans run unpinned (their writes are the new
+  record).
+
+### Gates (CPU unless noted; this host, EPYC 7452; the HH2b system: Plummer galaxy N = 512 + 3 clusters x 32 stars
+inflated x4, the galaxy preset on its CPU route, leaf 16, p4, geometric MAC, cross fmm, coupling direct, dt 1e-3,
+`StrippingPolicy(r_factor=0.3, min_members=4)`, reserve 1 so the first edges re-plan the reserve)
+
+| gate | result |
+|---|---|
+| 1 runner == `run_segments` (3 x 2 steps, 96 stars stripped at edges 1-2, reserve 1 -> 79 -> 158) | **bitwise**: 0 of every state leaf differs (same program family); ledgered energy drift <= 3.9e-6 (raw 7.0e-6, the unledgered rest is the target-points -> tree representation), momentum 5.1e-9 |
+| 2 restart == uninterrupted, `.npz`, FRESH processes | from segment 1 (79 transfers + reserve re-plan 1 -> 79), 2 (17 transfers + re-plan 79 -> 158), 3 (ordinary): **bitwise**, every state leaf and every diagnostics row, `restored["bitwise"]` True |
+| 2 the same from **orbax** checkpoint directories | **bitwise**, all three |
+| 3 escapers + stripping (4 fliers at 6x escape speed, `EscaperPolicy(5.0)`: 33 escapers at the start, 3 more later) | 96 stripped, escapers 33 -> 36; ledgered drift with both ledgers <= **1.05e-6** over 6 edges (raw <= 7.9e-6); controls on the same IC: escapers alone <= 5.1e-7 (raw 1.3e-5), stripping alone <= 2.0e-7; every caller row and every star in exactly one place; restart from `.npz` at segments 1-3 **bitwise** |
+| 4 default path | identity **36/36**; a cluster-free `.npz` written by main 5fc168a0 continues here to 0 differing elements (reported mismatch: `versions` only); the shards below |
+| 5 GPU, functional (one shared A100 per process, contended, no timings) | galaxy 1e6 Hernquist (`galaxy_solver`: `dehnen_error`, leaf 64, p6) + 10 x 1e4 Plummer clusters (HH2b's gate-5 system), cross + coupling fmm, reserve 4096, 4 segments x 5 steps, dt 2e-3, an orbax checkpoint per edge: 1042 stars stripped (991 at edge 1, one star-tree re-plan at that refresh), energy drift <= 1.5e-8 (ledgered the same), momentum <= 2.2e-9, device peak 1.84e9 B. A run SIGKILLed after its segment-2 checkpoint and continued in a fresh process on another card: **0 of 25 state arrays differ** from the uninterrupted run, `restored["bitwise"]` True -- with `--xla_gpu_deterministic_ops=true` next to the fusion autotuner off. Without it two uninterrupted runs already differ after one segment (11 of 25 arrays, 8e-7): the clusters' GPU path (target walks, direct sums) is not deterministic run to run, so a GPU continuation is bitwise only under deterministic ops |
+
+**CI** (CI arguments, this host): `integration-strict-carried` (new; io extra) 7 passed at typecheck 0 and 1 (8 min, peak
+RSS 2.6 GB); `integration-strict-scheme` 12; `characterization` 21; `unit` (typecheck 1) 1478 passed / 202 skipped;
+`distributed-segment-scheme` 3 (2 forced devices); `distributed-checkpoint` 15 (4 forced devices); `py-floor` 63;
+`test_shards.py check` rc 0. GitHub: #524 47/47 green.
+
+**GPU restarts need deterministic ops for the clusters** (launch environment): the built-in runner's bitwise GPU
+continuation needs only the fusion autotuner off; with clusters also `--xla_gpu_deterministic_ops=true`.
+
+### The retry's host copy: donated segments (2026-11-24)
+A failed verdict reruns the segment from its start, so `run_carried` kept every segment's start carry on the device: a
+second galaxy state for a retry that is rare. In the production runs, 16 retries came in about 40,000 segments, and
+the 1e8 Sgr run had 1 in 4,428. Now:
+
+- **`CarriedScheme.keep_start(carry)` / `restore_start(kept)`** (optional members): `keep_start` takes a host copy of
+  the start before the segment; on a GPU this is `strict_carry.host_copy`, an asynchronous copy into pinned memory, as
+  `strict_run_v2`'s retry copy. The segment then runs DONATED (`segment(..., donate=True)`) and writes its end into the
+  start's buffers. Only a retry calls `restore_start`, which puts the copy back on the device bitwise. Without the
+  pair, a scheme keeps today's behaviour.
+- **Which segments donate**: every segment after the first. The first donates only with
+  `SegmentConfig.donate_input` or after a restart from a file, when the carry is the runner's own.
+- **`donate_input` releases the caller's state** once the scheme's start has copied it, as the plain runner does after
+  its split. The exception is a carry that holds that very array. Without this, the clusters path kept the caller's
+  `[N, 2, 3]` on the device for the whole run: 2.4 GB at 1e8, which made the first 1e8 GPU attempt run out of memory
+  in an edge re-plan.
+- **nornax's `ClustersRunnerScheme`** implements both: `_Programs.segment_donated` is `jit(cluster_rollout,
+  donate_argnums=0)`, and `keep_start` copies every state leaf with its sharding and weak type.
+
+**Gates.**
+- Identity `w7-main-cpu` vs `hostcopy-tip-cpu`: **PASS 36/36**.
+- `tests/integration/strict/test_runner_carried.py` (8 passed, 1 skipped):
+  - a donated segment's retry reruns from its host copy and equals the uninterrupted run bitwise;
+  - with `donate_input`, the first segment donates too and the caller's state is released.
+- nornax's runner tests (20 passed).
+- CPU smoke through `ProductionRunner` (20,000 + 3 x 200, one forced retry): equal to the undonated run bitwise.
+  Keeping the start took 0.02-0.2 s and restoring it 0.005 s.
+
+**GPU, 1e8 + 150 x 1e3** (HH3a's gate-4 system: seed 21, reserve 8192, 2 steps per edge; one A100, `cuda_async`, mem
+fraction 0.95, deterministic ops). The run donates throughout, with one retry FORCED at the second segment. The
+baseline is HH3a's `run_segments` row, which kept the start on the device. Record: `mn-scratch/integ/hostcopy/`.
+
+| | HH3a (start kept on device) | donated + host copy |
+|---|---|---|
+| device in use at an edge | 13.97 GB | **10.34 GB** |
+| segment peak | 39.15 GB | **≤ 36.5 GB**¹ |
+| run peak (includes edge 1's full 1e8 re-plan) | — (no edge re-plan) | 38.26 GB |
+
+- Edge 1's refresh verdict failed (the star tree), and the edge re-planned the full 1e8 galaxy force. HH3a's run
+  never had to, and that re-plan is what ran out of memory with the caller's state still held.
+- The forced retry reran segment 2 from the host copy. 1,180 + 48 stars were stripped (HH3a: the same 1,180 + 48).
+  Ledgered dE/E was -2.9e-9 / 9.3e-9 and |dP| ≤ 1.4e-9 (HH3a: dE/E ≤ 9.4e-9, |dP| ≤ 4.0e-10).
+- Functional only: these are contended cards, so no timings. The run was killed from outside during its last
+  segment, so there is no final digest.
+
+¹ From the first attempt: the allocator's `MaxInUse` through the first donated segment, 34.02 GiB, measured with the
+caller's state still held (2.8 GB).
+
+### Open
+- The mesh (nornax section 12 item 2), Aarseth internal steps (item 3), the Odisseo science layer (item 4), HoreKa
+  timing (item 5), the open physics choices (item 6: today's defaults kept).
+- An edge re-plan at 1e8 prepares the new galaxy plan while the old one is still on the device: 38.26 GB peak with
+  1e8 + 150 x 1e3 clusters. It fits now, but with little headroom. Releasing the old plan first is the lever if a
+  bigger run needs it.
+- Re-plans compile a new program set (HH2b's finding): size the reserve generously.
+
+## HH4c — the clusters on the mesh: a carried scheme's mesh form (hybrid Hermite session 4, wave 8, 2026-11-24)
+
+nornax `docs/hybrid_hermite.md` section 16 has the scheme side (ownership, the slow force on the mesh, stripping, the
+API); this section the jaccpot side. Report: `mn-scratch/hh4c/REPORT.md`.
+
+### What was built (jaccpot)
+
+- **A carried scheme's mesh form** (`jaccpot/scheme.py`, `jaccpot/production.py`, `jaccpot/carried.py`). A
+  `CarriedScheme` (HH3b) with `bind_mesh(mesh) -> scheme` runs in the multi-GPU mode:
+  `ProductionRunner(mesh=m, scheme=s)` binds it (`self.scheme = s.bind_mesh(m)`) and runs `jaccpot.carried`'s loop
+  through it -- the same segments, retries, edges, diagnostics rows, callbacks and restart files as on one card; no
+  `MeshBackend`. `check_mesh_scheme` lets such a scheme through and still refuses a carried scheme without
+  `bind_mesh`. A bound scheme's optional `restore_specs(meta)` gives every restart array its sharding
+  (`checkpoint.restore_arrays`: each process reads its own shards); `RunResult.mode` is `"mesh"`. Escapers with a
+  carried scheme on the mesh are refused. `scheme=None` and `SplitStepScheme` s take the old code paths: default
+  programs unchanged by construction (identity below).
+- **`jaccpot.distributed.clusters_mesh.MortonPartition`**: the galaxy's ownership for nornax's mesh clusters, inside
+  `shard_map` -- `repartition(x, m, n_live, payload)` routes the rows with `sfc_repartition` in the force's box
+  (`global_mesh_bounds` with the force's box shape; every payload array travels bitwise with its row; a decline moves
+  nothing), and `owners(points, cuts)` is `sfc_repartition`'s rule (`searchsorted(cuts, morton(point))`, the cuts each
+  device's lowest live code as `migration.splitters_shard`) for a cluster's centre of mass.
+- **`FusedMeshForce.shard / potential_shard(targets=)`** (`template_force.mesh_force_shard`,
+  `mesh_potential_shard`): a callable `targets(provider, topology)` evaluated on the device's topology after the
+  force; its result is appended. nornax evaluates there the field of the device's sources at every cluster's stars
+  (`provider.target_field`), one rebuild for both, and sums the partial fields over the mesh. `targets=None` (every
+  existing caller) leaves the programs as they were.
+
+### Gates
+
+CPU, forced host devices (this host, loaded); the full table is nornax `docs/hybrid_hermite.md` section 16.
+
+1. **One-device mesh == the single-card clusters runner, bitwise** (the HH2b system, fused lane, galaxy preset CPU
+   route): 23 / 23 state leaves and every diagnostics row, 96 stars stripped, reserve re-plans 1 -> 79 -> 158.
+2. **2 and 4 devices vs one card**: the direct reference force 1.1e-16 (positions), membership identical; a cluster
+   crossing a fixed domain boundary moves as one block and the run is bitwise the run on a partition it never
+   crosses. The fused mesh lane on 2 devices (`FusedMeshForce` + `targets=` + `MortonPartition`): at the same
+   positions the stars' slow acceleration vs fp64 direct 2.2e-3 (one card 2.7e-3), the galaxy's 2.9e-3 (2.7e-3);
+   membership identical at every edge (empty slots masked out of the target walks); ledgered drift and momentum in
+   the card's class. 4 devices:
+   the same force class; the ledgered energy by fp64 direct sums of the same states drifts 3.0e-7 (card 3.6e-7),
+   while the runner's FMM energy diagnostic shows a -1.8e-5 offset from the first stripping edge on: term by term it
+   is all `W_gg`, the mesh potential of the galaxy rows (`mesh_potential_shard`; FMM - direct -3.0e-6 at the start,
+   -5.8e-6 after the edge, one card -1.6e-6, geometric theta 0.8), within its validated W accuracy; the clusters'
+   terms (`W_gc` through `targets=`, `W_cc_inter`) are within 5e-7.
+   **GPU** (2 shared A100s vs one card, functional; galaxy 1e6 `dehnen_error` + 10 x 1e4 clusters, 3 x 5 steps):
+   membership identical at the end (1037 stripped, the same ids), the slow accelerations 3.2e-4 (stars) and 2.1e-4
+   (galaxy) of the card's, ledgered drift <= 3.5e-8, momentum <= 3.5e-9, device peak 1.77 / 1.72 GB.
+3. **Restarts**: orbax per edge, fresh-process resumes at stripping edges, same device count: 0 / 19 arrays differ
+   (2 and 4 devices, direct), 0 / 23 (2 devices, fused mesh lane), bitwise at 1 device (fused).
+4. **Identity** `provider_hlo_identity compare w8-main-cpu hh4c-tip-cpu`: PASS 36/36.
+
+### Tests, identity, CI
+
+- `tests/distributed/test_carried_mesh_seam.py` (`distributed-tier`, 2 forced devices; its orbax case in
+  `distributed-checkpoint`): the seam on a test-local carried scheme (dispatch, mode, `.npz` and orbax restarts onto
+  the mesh's sharding, refusals) and `MortonPartition` (rows routed with their payload, every live row owned by the
+  device holding it, both box shapes).
+- `tests/distributed/test_mesh_force_targets.py` (`distributed_segment`): the hook leaves the force bitwise, the
+  partial fields summed over two devices are the field of all sources at the points.
+
+## HH5 — cluster hardening: a carried restore keeps the writer's tree (hybrid Hermite session 5, wave 9, 2026-11-25)
+
+Track HH5 (wave 9). jaccpot's part is the restore of a carried scheme (HH4b request 2); the clusters' part (empty
+slots out of the star tree, re-plans that grow only what failed, `coupling="fmm"` with one cluster) is nornax's
+(`docs/hybrid_hermite.md` section 17). Scripts and rows: `mn-scratch/hh5/`.
+
+### The failure (HH4b, 1e7 on GPU)
+
+A `.npz`-restored clusters run (`ProductionRunner(scheme=ClustersRunnerScheme(...))`) refused its first segment:
+"fused payload static target-block cap was not preflighted before entering traced strict refresh:
+num_leaves=1448960 ...". A carried scheme's restore re-prepares its force at the restart's positions for its
+structure, installs the writer's template shapes, and runs every program pinned to the writer's trace-time state
+(`jaccpot.carried.trace_state`, HH3b). Two things were not in that record:
+
+1. **The static target-block preflight key** `(num_leaves, block_size, cap)` (and the resolved cap): the eager
+   prepare sets it on the engine, and the traced refresh refuses to start unless the key equals its own. The restore's
+   re-prepare set it with ITS leaf count; the pinned programs trace with the writer's template.
+2. **The leaf capacity before the re-prepare.** `leaf_capacity="auto"` is fixed at an engine's FIRST prepare (the
+   writer's at its start, or grown by a tree re-plan, `_replan_tree_from_needs`). A fresh process sizes its own at the
+   restart's positions, so the re-prepared tree had another shape: besides (1), its static-radix topology key (a hash
+   of the tree's shape, in the template's static aux) differed, and the restore reported `provider_key` -- "not
+   bitwise" (HH4b's bundle warning). `ProductionRunner`'s own restore installs the recorded leaf capacity before its
+   prepare; the carried path did not.
+
+HH4b's workaround (`patch_jaccpot_csr_restore_preflight` in Odisseo's demo) loosened the check on the CSR lane only.
+
+### The fix (`jaccpot/carried.py`)
+
+- `trace_state` records, per engine, `static_target_blocks = {cap, preflight}`; `pinned_trace_state` installs them
+  (a record written before HH5 has none: the engine's own, as before). The traced refresh's check then compares the
+  writer's template with the writer's key, as in the writing process -- the check itself is unchanged.
+- `install_recorded_tree(engines, record)` (new, public): the record's leaf capacity and depth bound on the engines
+  BEFORE a restore re-prepares on them (left installed: the writer's engines had them). nornax's
+  `ClustersRunnerScheme.restore` calls it (nornax `f5d84c9`); a carried scheme should.
+- No change to `_large_n_pipeline.py`'s check, to `production.py` or to any default program.
+
+### Gates
+
+| gate | result |
+|---|---|
+| CPU reproduction on main (`hh5/scripts/repro_preflight.py`; the HH3b runner system, the writer's galaxy leaf capacity 2048 -- as a re-plan grows it -- vs 1024 from a fresh prepare; `.npz` at segment 2, fresh process) | main: **RuntimeError "fused payload static target-block cap was not preflighted ... num_leaves=2048 block_size=4 max_blocks_per_leaf=64"** (`runs/pf_grow/restore_main.log`) |
+| the same checkpoint (written by main) restored by HH5 | continues (no refusal); `mismatches` = `versions` only (another git HEAD wrote it); 1 / 23 arrays differ from main's own run (HH5's star tree after the stripping edge, nornax section 17) |
+| HH5 writer + HH5 restore, same system | **bitwise**: `restored["bitwise"]` True, no mismatch, 0 / 23 arrays differ from the uninterrupted run (`runs/pf_grow_tip`) |
+| `test_a_restart_keeps_the_writers_tree_and_target_block_preflight[npz, orbax]` (`integration-strict-carried`): a writer with a grown leaf capacity, restored in a fresh runner | bitwise to the uninterrupted run, no mismatch; a scheme without `install_recorded_tree` continues too (the record's key) and reports `provider_key` |
+| GPU 1e7 + Pal 5 4096 (HH4b's `pal5_live_gpu` configuration), `.npz` restart after 2 segments, fresh process, NO Odisseo patch | **runs**: `restored["bitwise"]` True, no mismatch (the engines' record matched the re-prepared providers' digests), segments 3-4 ran (8 stars stripped), ledgered drift <= 4.4e-8, device peak 5.2 GB (writer) / 4.6 GB (restore); a shared A100, functional (`mn-scratch/hh5/runs/gpu_restore_1e7`). HH4b's restore of the same configuration refused its first segment |
+| identity `provider_hlo_identity compare w9-main-cpu hh5-tip-cpu` (jaccpot ab56ce44, yggdrax 24de6c3) | **PASS 36/36** |
+## M4 — the exchange that scales: a LET exchange of the cross summaries (wave 9, session 1, 2026-11-25)
+
+**Question** (plan M4): the symmetric cross exchange (M1) all_gathers every device's whole two-sided summary tree,
+`S` rows per device, so every device receives `(ndev - 1) x S` rows per force: the volume grows linearly with the
+device count at fixed particles per device, and so does the gathered table's memory. Can each device send a peer only
+what that peer's cross walk can open, keep M1's momentum argument, and get the same forces?
+
+**Answer:** yes, opt-in (`exchange="let"`), bitwise to the all_gather path on every configuration tried (CPU 2/4/8
+devices, both MACs; GPU 2 cards), pair sets identical on every device, momentum at round-off.
+On 2 and 4 A100s (1e6 Plummer per card) the LET receives 3.8-5.8x fewer bytes per device than the all_gather, within 1.39-1.48x of the exact minimum; whether the volume stays flat at 32 GPUs is HoreKa's to measure (M5).
+
+### Design (`jaccpot/distributed/let.py`)
+
+Request rounds of decreasing granularity (`CrossCapacities.let_coarse_particles`, default `(64, 4)` leaves' worth of
+live particles), between the summary rows (`_summary_rows`) and the default exchange's walk:
+
+1. **Round blocks.** In round `r` each device sends every peer the nodes whose parent is EXPANDED for that peer:
+   above the FIRST size (everywhere), requested by that peer, or inside a subtree the peer requested in round `j < r`
+   and above round `j + 1`'s size (the whole subtree when it already holds no more than that size). The finer sizes
+   apply only inside requested subtrees, so a far peer gets the first round's top and nothing more. Expanded is closed
+   upward, so every ancestor of a sent node is expanded and no per-peer ancestor query is needed; every cut node of a
+   round is a node of that round's global top (the root and the children of nodes above its size), so one
+   peer-independent pointer doubling per size finds the requester of every node inside a requested subtree. A sent
+   internal node that is not expanded is a CUT node (a flag column). One ragged all-to-all.
+2. **Request walk.** Each device runs the cross walk (same MAC, criterion table, floor, capacities and orientation:
+   lower device first) between its FULL tree and every block it received, in one seeded walk. Every cut node gets two
+   children: a PROBE (a leaf copy of itself) and a dead slot. Above the cuts the walk is the full walk on the same
+   floats, so it splits a cut node exactly when the full walk would; a split always leaves an output pair holding the
+   probe (accepted, near, or under the other side's split), and an unsplit cut node never puts its probe in a pair.
+   A probe in an output pair is a request; the requests go back in a ragged all-to-all whose blocks are the received
+   blocks reversed, so they arrive aligned with the sender's own send buffer.
+3. **Final blocks.** The same rule after the last round, whose requests go whole, in one ragged all-to-all; the cross walk runs
+   over them (`_let_walk`) and the default exchange continues.
+
+- **The pair sets are the all_gather path's, exactly.** A node the full walk splits has every ancestor split. The
+  highest one that is not expanded was sent (its parent is expanded) as a cut node in some round, and that round's
+  request walk requested it. So every node the full walk splits travels with its children, and the walk over the final
+  blocks visits the full walk's pairs on bitwise-identical rows. No bound, no MAC-specific geometry.
+- **Momentum (M1) by construction.** Device `s` walks (its block for `d`, the block `d` sent it), device `d` (the block
+  `s` sent it, its block for `s`): the SAME two blocks, in the same orientation (lower device first).
+- **Device order (a bug found on four A100s).** yggdrax's walks queue every child pair as `(lo, hi)` by index, so a
+  radius tie is split by INDEX order, and the all_gather layout's index order is the device order. A LET table that
+  put this device's rows first whatever its index made the highest device orient its pairs the other way from its
+  peers on a tie: on 4 x 1e6 Plummer (fp32) device 3's pair set differed (acc 1.7e-7), the CPU fp64 runs and two
+  cards never hit a tie. Both the request walks and the final walk now run on the table permuted into device order
+  (`let.device_order_walk`: received rows of lower devices, this device's, the rest) and map the pairs back.
+- **Downstream unchanged.** The walk's pairs in the LET index space `[send buffer | receive buffer]` feed the default
+  exchange's code (`cross._symmetric_exchange(let=...)`): a slot of the send (receive) buffer IS one (peer, node), the
+  blocks run in device order and within a block in the sender's ascending summary index, so the rows, sizes and pair
+  rows equal the `[ndev x S]` presence maps' (`_let_rows_by_peer`), and the multipole and particle exchanges, the
+  (target, source) order and every sum are the default's. The presence maps span `T + R` slots, not `ndev x S`.
+- **Static shapes.** `CrossCapacities.let_send_cap`, `let_recv_cap` (rows; every round's blocks are part of the final
+  ones, so the final buffers serve every round) and `let_coarse_particles`. Their needs are exact past the buffers
+  (`CROSS_NEEDS_FIELDS` `let_send_cap`, `let_recv_cap`); the last request walk's pair counts are maxed into the walk's
+  own needs. A buffer overflow or a lost request (any device: `pmax`) sets the cross flag and marks the walk's needs as lower bounds; the segment
+  retry's `replanned` grows them like every other capacity. A measurement on the all_gather exchange reports 0 for the
+  LET's and leaves them alone (`from_needs`).
+- **What was tried first (and why it is gone).** A per-peer descriptor and a conservative "could this node be split"
+  bound (`7ee0beb7`, `fb1cc8b9`: radius bins with boxes, then annuli): bitwise and pair-exact, but on Plummer it sent
+  every row. The radix tree of a centrally concentrated system has nodes of radius 8+ around a 0.3 core, and no compact
+  summary of a peer's tree bounds that: even the bare opening angle at theta 1 opened every node, against 38-42 % of
+  rows the walk actually needed (2 x 1e6, `dehnen_error`). The request walk asks the walk instead of bounding it.
+  Then one request round at 64 leaves asked for ~every cut node under eq (16a) (100 % of rows); a second round at 4
+  leaves (57 %) at first applied its size everywhere, so every peer got the finest top (~34k of 104k rows per peer on
+  four cards) whatever it requested; finer sizes now apply only inside requested subtrees.
+
+### API
+
+- `make_cross_hook(exchange="all_gather" | "let" | None)`; `None` reads `JACCPOT_CROSS_EXCHANGE` (default
+  `all_gather`). `FusedMeshForce(cross_exchange=...)` and `make_mesh_cross_hook(exchange=...)` pass it through; the
+  runner's mesh mode, the multi-process runtime and M3's restarts pick the env var up unchanged.
+- The LET runs on the symmetric exchange (the default), any MAC and the criterion; forward only (`grad_sink`
+  refused: the reverse seams replay the all_gather layout); the controls (one-sided, CSR, tiles, receiver walks)
+  refuse it.
+- `hook.exchange` names the exchange; `hook.let_options["coarse_particles"]` overrides the granularity (a test seam).
+- Diagnostics (`record=`): `let_send_rows`, `let_recv_rows`, `let_send_bytes`, `let_recv_bytes`, `let_send_sizes`,
+  `let_recv_sizes`, `let_overflow`, `let_requested`, `let_coarse_rows`; the walk pairs are recorded in the gathered `[ndev x S]` index space under both
+  exchanges, so pair sets compare as they are.
+
+### Gates
+**GPU (gate 5; also gates 1-3 at production-like size).** Plummer (a = 0.3, r < 20), 1e6 particles per card, galaxy
+of the probe `m4/exp/let_probe.py`: leaf 64, p4, theta 0.8 / eq (16a) at eps 1e-4 (floor 0.0246), fp32 working dtype,
+`--xla_gpu_deterministic_ops=true` + the #398 ragged flags (native NCCL), cards by autocvd on the shared host
+(functional only, no timings). Each run: the start force on one decomposition with the all_gather exchange twice
+(A-vs-A control) and the LET once; the pair sets compared per device in the gathered index space; the exact minimal LET
+counted from the all_gather walk's pairs (every node a pair touches, its ancestors and the children of every split
+node). Capacities `for_shard`, LET buffers `(ndev - 1) x S`, default rounds `(4096, 256)` particles.
+
+| MAC | cards | acc vs all_gather | pair sets | A-vs-A | rows recv / device: all_gather live, LET mean (max), exact | bytes recv / device: all_gather (padded), LET mean (max) |
+|---|---|---|---|---|---|---|
+| `dehnen` | 2 | bitwise | 2/2 equal | bitwise | 109,047; 43,134 (43,255); 30,939 | 8.39 MB; 1.55 MB (1.56) |
+| `dehnen_error` | 2 | bitwise | 2/2 equal | bitwise | 109,047; 63,647 (66,033); 43,859 | 14.68 MB; 3.82 MB (3.96) |
+| `dehnen` | 4 | bitwise | 4/4 equal | bitwise | 311,755; 107,851 (183,807); 86,593 | 25.17 MB; 3.88 MB (6.62) |
+| `dehnen_error` | 4 | bitwise | 4/4 equal | bitwise | 311,755; 174,831 (256,619); 124,379 | 44.04 MB; 10.49 MB (15.40) |
+
+Final code (e0528f5b). No overflow, no hang, `momentum` (`|sum m a| / sum m |a|`, fp32) 5.1e-9 to 7.3e-9 on both
+exchanges alike. The LET sends 1.25-1.45x the exact minimum (whole requested subtrees of at most 256 particles).
+Rounds: `(65536, 4096, 256)` on four cards is bitwise too and sends the same (109,380 / 174,831 rows): with four
+domains every peer is a neighbour; at 2 cards `(4096, 512, 64)` sent 1.50x exact against `(4096, 256)`'s 1.45x. One
+round at 1024 particles requested ~every cut node under eq (16a) (100 % of rows). The four-card rows above were first
+run before the device-order fix: device 3's pair set differed there (below).
+
+**CPU, forced devices (gate 1; fp64).** The same probe on forced CPU devices (the interpret-mode lane), 8192 particles
+per device, leaf 64, the A4 ICs subsampled (`a4/local/ics/{galaxy,merger}.npz`) and Plummer; rounds `(4096, 256)`:
+
+| MAC | IC | dev | N/dev | dtype | acc bitwise | pairs equal | momentum | live S/dev | all_gather live rows recv (mean) | LET rows recv mean / max | exact rows recv | LET/exact | all_gather B recv (padded) | LET B recv mean / max | requests | overflow |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| dehnen | galaxy | 4 | 8192 | f64 | True | True | 1.4e-10 | 931 | 2794 | 2451 / 2665 | 1769 | 1.39 | 393024 | 176472 / 191880 | 622 | False |
+| dehnen | merger | 4 | 8192 | f64 | True | True | 1.9e-10 | 942 | 2826 | 2425 / 2791 | 2015 | 1.2 | 393024 | 174636 / 200952 | 616 | False |
+| dehnen | plummer | 8 | 8192 | f64 | True | True | 2.8e-17 | 920 | 6445 | 4353 / 5471 | 2945 | 1.48 | 917056 | 313470 / 393912 | 2130 | False |
+| dehnen (c28d4e21) | plummer | 2 | 8192 | f64 | True | True | 2.0e-17 | 1008 | 1008 | 1008 / 1121 | 996 | 1.01 | 131008 | 72576 / 80712 | 127 | False |
+| dehnen (c28d4e21) | plummer | 4 | 8192 | f64 | True | True | 2.1e-17 | 927 | 2781 | 2750 / 2811 | 2400 | 1.15 | 393024 | 198000 / 202392 | 672 | False |
+
+`dehnen_error` on CPU: the CI test (2 devices) and M1's momentum test (below); its CPU compiles took 2-2.5 h each on
+this host, so the larger CPU cases ran `dehnen` and eq (16a) is covered on 2 and 4 A100s above. Rows marked
+`(c28d4e21)` ran the rule before e0528f5b (finer sizes everywhere: more rows, the same pairs). At these
+sizes most rows are needed (~1000 summary nodes per device): the CPU rows pin exactness on more devices and ICs, the
+GPU rows show the volume. The galaxy and merger ICs' momentum residuals, 1.4e-10 and 1.9e-10, are the same on both
+exchanges (bitwise): their particle masses differ by component (disc, bulge, halo), unlike M1's equal-mass round-off
+table; a one-card check of that is open (not an exchange question). A
+`dehnen_error` merger run was invalid (the all_gather force itself flagged a local-lane capacity, bit 512, under the
+probe's fixed test capacities) and is not reported.
+
+**Bytes (gate 2): not demonstrable on <= 4 devices; the claim moves to M5.** At 1e6 per card the LET's received bytes
+per device grow 2.5x from 2 to 4 cards (`dehnen`; `dehnen_error` 2.7x) against the all_gather's 3.0x: the LET is 5.4x
+/ 6.5x (`dehnen`) and 3.8x / 4.2x (`dehnen_error`) below the all_gather at 2 / 4 cards, but on four Morton domains of a
+Plummer sphere every domain borders every other at the centre, so the neighbour count has not saturated. What stays
+O(ndev) in the LET is the first round's top (the root and the children of every node above 4096 particles, ~11k of
+~105k rows at 1e6 per card), which every peer receives, near or far. Flatness needs the neighbour count to saturate
+(a device in a 3-D decomposition of 32 has ~26 neighbours at most) and a coarser first round for the far peers
+(`let_coarse_particles=(65536, 4096, 256)` is bitwise and costs the same at four cards): M5 item 1.
+
+**Momentum (gate 3).** `tests/distributed/test_mesh_cross_momentum.py` (M1) with `JACCPOT_CROSS_EXCHANGE=let`: 2
+passed, residuals identical to the all_gather run's (`dehnen` total 1.74e-17, cross part 4.06e-17, share 0.52;
+`dehnen_error` 6.45e-17 / 1.23e-16). Every probe row above: momentum identical on both exchanges.
+
+**Multi-process (scope 3) and restarts (gate 6).** M3's `write_and_restart` scenario
+(`tests/distributed/_checkpoint_scenarios.py`: ESC's Plummer 1024 + 8 fliers, escapers off, the fused CPU lane
+`dehnen`, 6 segments x 10 steps at dt 1e-3, migrating, an orbax checkpoint at every edge) with
+`JACCPOT_CROSS_EXCHANGE=let`, one process x 2 devices (`sp`) and 2 processes x 1 device (`mp`, `jax.distributed`,
+gloo), and the all_gather exchange (`sp`) as reference (`m4/exp/restart_let.py`): the run in one go, a fresh runner
+restarted from its middle checkpoint, and a chain of three runs each restarted from the previous one's last checkpoint
+are **bitwise** equal (state and carried acceleration) on both sides; `sp == mp` bitwise; and the LET runs equal the
+all_gather run bitwise. 24/24 comparisons.
+
+**Identity.** `provider_hlo_identity compare w9-main-cpu m4-tip-cpu`: **PASS 36/36** (the single-card programs; the
+diff touches `jaccpot/distributed/` only).
+
+**CI.** `tests/distributed/test_mesh_let_exchange.py` (new job `test-distributed-segment-let`, 4 forced devices):
+2 passed locally with `JACCPOT_RUNTIME_TYPECHECK=1` in 4:47, CI-like peak RSS 4.35 GB (`-n 0`); the LET receives
+fewer rows than the all_gather's live ones on every device (`dehnen` x4: 213-241 vs 325-369). `test_shards.py check`
+rc 0. Top-level `tests/unit` guards and `tests/unit/distributed` (typecheck): pass.
+`tests/distributed/test_cross_capacities_cpu_e2e.py` (4 forced devices): 6 passed, 2 skipped, after a fix
+(`replanned` grew the LET buffers from a need of 0). pre-commit clean.
+
+
+### Memory per device (from the shapes)
+
+| | all_gather (default) | LET |
+|---|---|---|
+| summary rows received | `(ndev - 1) x S_cap x k` floats (the padded tree, static) | `R x (k + 1)` (`let_recv_cap`), live rows only on the wire |
+| walk table | `ndev x S_cap` rows (the gathered table) | `T + R` rows (`T = let_send_cap`) |
+| presence maps (4 per force) | `ndev x S_cap` int32 each | `T` or `R` int32 each |
+| request rounds | - | per round: a send buffer `T x (k + 2)` and a receive buffer `R x (k + 2)`, a request walk over `S + 2 R + 1` rows (the cross walk's list capacities), the requests back (`R` floats out, `T` in) |
+| request tags | - | `ndev x S` int8 (the round each node was requested in, per peer) |
+| per-peer pack | - | `O(S)` temporaries per peer (fori_loop); one `log2 S` pointer doubling per size, per force |
+
+`k = 8` (geometric) or `8 + p + 2` (eq (16a)). On CPU the ragged exchange's fallback all_gathers the send buffer
+(`ndev x T` rows), so the memory claim holds on the native (GPU) transport only. The single-card default path is
+untouched.
+
+### Cost-weighted cuts (scope 2: primitive only)
+
+`migration.work_balanced_splitters_shard(positions, count, work, cubic=..., max_rows=...)`: the count-balanced cuts'
+structure (the devices' live codes in device order ARE the global sequence) with every row weighted by its work: cut
+`j` is the code of the first row whose inclusive cumulative work exceeds `j / ndev` of the total (the rank by one
+`psum`, the code by one `pmin`). `max_rows` clips every cut's rank to within `s` of the count-balanced rank, `s =
+(max_rows - ceil(N / ndev)) // 2`, so no device ends with more than `max_rows` rows and the migration is never
+declined for its shard. `tests/unit/distributed/test_work_balanced_splitters.py` (4 forced devices, in
+`distributed-tier`): a 10x-costlier quarter of the Morton curve is split to within one row's work; uniform work gives
+the count cuts; `max_rows` binds.
+NOT wired into the runner yet, and gate 4 (merger at pericentre, imbalance <= 10 %) not run: the per-particle work has
+to come out of the fused lane (per-leaf near pair counts x leaf occupancy, far pairs per node pushed down to the
+leaves), which is session 2's first item.
+
+### The hierarchical exchange (design; cannot be tested locally)
+
+HoreKa: 4 A100s per node on NVLink, nodes on InfiniBand HDR. Today the LET is ONE ragged all-to-all over the
+flat mesh axis; NCCL routes each pair over NVLink or IB, so the bytes on IB are already only what remote peers need,
+but every device posts `ndev - 1` messages and a remote node receives up to four copies of the coarse rows (each of its
+devices gets its own block from every sender).
+
+- **Per-node LET, then an on-node fan-out.** Sender `s` sends each remote NODE one block: its top plus the union of
+  the subtrees that node's four devices requested (the requests OR over the node), and sends that one block to the device with its own local index on the remote node (an all-to-all over the node axis:
+  `nnodes - 1` messages over IB instead of `4 (nnodes - 1)`). That device broadcasts it inside its node over NVLink
+  (an all_gather over the local axis). On-node peers keep per-device blocks.
+- **Momentum still holds by construction** if BOTH ends walk the same blocks: `s` walks (its block for node(d), d's
+  block for node(s)) and `d` the same pair, so a device keeps its per-node send blocks for its own walk. The pairs then
+  equal the all_gather path's because a union of exact requests still holds every row each walk opens.
+  Cost: a remote node's four devices walk the same coarser block, and the block is a little larger than any one of
+  theirs.
+- **In JAX:** a 2-D mesh `("node", "local")` and the hook's collectives on one axis each (`all_to_all` over `"node"`,
+  `all_gather` over `"local"`); the fused lane's mesh is 1-D today, so this needs the lane's axis plumbing to accept a
+  tuple of axes (the M2 runtime already builds the global mesh process by process).
+- **Overlap:** the request rounds and the LET exchange depend only on the summary rows (after the upward pass);
+  the local walk and the local M2L do not depend on them. XLA's latency-hiding scheduler
+  (`--xla_gpu_enable_latency_hiding_scheduler=true`) can overlap the collective with that work; whether it does on the
+  fused lane's program is an M5 profile item.
+- **The first round is the O(ndev) term.** Every peer gets the first round's top (a few % of the tree), and each
+  request walk costs about one cross walk. At 32 GPUs that top is ~0.3-1 tree per device against the all_gather's 31
+  trees. Session 2: skip the first round's top for peers whose root pair the walk accepts outright (decided from the
+  roots alone), and measure whether two rounds or three pay on HoreKa.
+
+### M5 inputs (what HoreKa must measure for M4's claims)
+
+1. **Bytes per device per force**, LET vs all_gather, weak scaling at 1/2/4/8 nodes (4/8/16/32 GPUs) on Plummer, the
+   disc and the merger at ~3e7 per GPU: `record=` gives `let_send_bytes` / `let_recv_bytes` and `summary_nodes`; the
+   all_gather's is `(ndev - 1) x max_summary_nodes x k x 4` B. The claim to check: the LET's received bytes per device
+   stay flat in the device count (within the geometry's surface-to-volume change), the all_gather's grow linearly.
+2. **Exchange time** per force: the named scopes `cross_let_top`, `cross_let_request` (the request walk),
+   `cross_let_pack`, `cross_exchange_let`
+   against the all_gather (`cross_summary_tree` + the gather), in an `nsys`/XLA profile on 1 and 8 nodes.
+3. **Weak-scaling efficiency** with the LET (U4: >= 70 %, "the higher the better") and device peak memory against
+   the all_gather at 1e9 on 32 GPUs.
+4. **Bitwise on HoreKa:** LET vs all_gather at 2 nodes with `--xla_gpu_deterministic_ops=true` and an A-vs-A control
+   (as gate 5 here).
+5. **The cross-node NCCL barrier re-check** (the #398 hang, upstream draft `docs/xla_ragged_nccl_barrier_bug_report.md`,
+   not filed): `bench/repro_jax_ragged_all_to_all_nccl_fallback.py` as 2 nodes x 4 GPUs, one process per GPU
+   (`jaccpot.distributed.multiprocess.initialize`, SLURM launcher), three arms: (a) the production flags
+   (`RAGGED_EXCHANGE_XLA_FLAGS`, barrier off): expect every row back, 20 calls; (b) the NCCL fallback with the barrier
+   at its jax 0.11 default (on): expect the remote rows missing on call 0 and a hang on call 1 -- does it also hang when
+   the remote peer is on ANOTHER node, and does the intra-node pair still fail?; (c) XLA's default one-shot kernel
+   (no flags): does it run across nodes at all (it needs peer access), and at what speed against (a)? Each arm under
+   `timeout 300` with `py-spy dump` on expiry. The job file belongs to M5 (`bench/slurm/`, owned by the lead this
+   wave).
+6. **Cost-weighted cuts** (after session 2 wires them): the per-device work (local + cross near and far pair counts)
+   max/mean on the merger at pericentre at 8 and 32 GPUs, count cuts vs work cuts, and the step time.
+## H2 — the HoreKa bundle on the mains of 2026-11-25 (wave 9, 2026-11-25)
+
+Nothing had run on HoreKa yet; since H1 audited the bundle (2026-11-10) jaccpot main moved through waves 6-8 and
+the bundle gained jobs hh, hh3, m3_node1/4. H2 moved `bench/slurm/h0/` to today's mains, audited every job, added
+the wave-8 jobs and re-verified it end to end. Library code is untouched (`git diff main -- jaccpot/` empty); only
+`bench/` and `docs/` changed. `bench/slurm/h0/README.md` stays THE guide; the runbook is in it and in the PR.
+
+**Pins.** yggdrax 24de6c3 (jaccpot's CI installs yggdrax main), nornax e9097126 for EVERY job, mimirax 339c041d,
+Odisseo `jaccpot-integration` a0e8848 (vepe99/Odisseo#49 still open). The separate `src/nornax-hh3` worktree of
+job hh3 (`H0_NORNAX_HH3_COMMIT`) is retired: its last pin was e9097126 itself. `requirements.txt` unchanged (jax
+0.11.2; jaccpot `>=0.11.2,<0.12` and `orbax-checkpoint>=0.12.9,<0.13`, the siblings `jax>=0.8`). The pre-#104 A-B
+arm stays: aaf8d6d's `_cell_partition.py` is still the only change to that file since #104, drops into 24de6c3,
+imports, and a 4096-particle CPU step in the bundle's venv gives main's far-pair count on both arms (87,704, as on
+f722c24).
+
+**Audit against today's code.**
+- No bench script or sbatch H1 audited changed since (`git diff 828c79c1 main -- bench/` adds files only), so their
+  arguments and H1's parser check stand. The jobs added since (hh, hh3, m3_node1/4) were checked against their
+  parsers' `--help` (choices included), as were their smoke `ROWS`.
+- The library's changes since H1 are additive with defaults kept (`target_points`, the carried runner, donated
+  segments only on the carried path, M3, the mesh's carried scheme; nornax's `skip_massless=False`); the default
+  programs stayed identity-checked wave by wave. yggdrax f722c24 -> 24de6c3 adds a segment-min/max path for leaf
+  bounds; the L pins show the fused lane's counts and B/p unchanged (below).
+- Every `JACCPOT_*` knob a job sets is still read, except two inert `JACCPOT_STATIC_STRICT_*` switches that the
+  vendored Odisseo harness (`compare_force.py`) sets; X6 removed them before H1 (harmless, left as vendored).
+- Fixed: `summarize.py` did not know jobs hh, hh3, m3_node1/4 (no status line, no rows). Section 9 lists them and
+  the new jobs; the status table and the SMOKE loop now flag a job whose log has FAILED row lines (the per-row
+  benches record a failed row and exit 0).
+- The grad job's CPU smoke leaves out `r_8e6_T16_grad_offload` (H1: ~390 GB compile, a 646 GB trace).
+
+**New jobs** (`bench/hybrid_clusters_runs.py`, `bench/slurm/hh/hybrid_clusters_runs.sbatch`, from HH4a's item-4 and
+HH4c's GPU-gate scripts; HH4c's/HH4a's systems: Hernquist galaxy + Plummer clusters on circular orbits):
+- `hh4a` (1 x 1, 5 h): the O(K M^2) internal sum's share of a slow step, fixed `n_sub` 16 vs `AarsethSteps(eta
+  0.02)`, M = 1e3 (K 1, 10) / 1e4 / 1e5 on a 1e6 galaxy and 1e5 / 150 x 1e3 on 1e8; `coupling` fmm vs none at 1e5.
+- `hh4c` (1 x 1 process over 4 cards, 7 h): `ProductionRunner(mesh=)` + `MeshClustersRunnerScheme` on 1 / 2 / 4
+  cards vs the single-card `ClustersRunnerScheme`: strong and weak at 1e7 (per card) + 10 x 1e4, the production
+  1e8 + 150 x 1e3 on 4 and 2 cards, 2e8 on 4 as a ceiling probe; start / first-segment / steady-step walls,
+  stripping, re-plans, owners, each card's peak.
+- Preflight entries hh4a and hh4c (20 entries now). Budget: the default set ~70.5 node-hours expected, 136 at
+  worst; the multi-node core M4/M5 wait on (`pins,scaling_mp,m1_*,m2g_*,mesc_*,m3_*`) ~21 expected, 41 at worst.
+
+**Local reference** (`local_reference.json`: L1-L3 at the new pins, shared A100-PCIE-40GB cards 3 and 6 via
+autocvd, A and A-vs-A). B/p, far pairs and L3's rel-L2 reproduce H1's exactly; walls are a ratio check only.
+
+| pin | step ms min (A / A-b) | B/p | far pairs | L3 force rel-L2 |
+| --- | --- | --- | --- | --- |
+| L1 (8e6 clipped Plummer) | 77.65 / 76.82 | 315.74 | 39,093,974 | - |
+| L2 (1e8) | 858.97 / 851.80 | 256.77 | 402,173,018 | - |
+| L3 (25M disc + bulge) | 240.77 / 239.50 | 255.36 | 94,801,662 | 4.179115652e-4 |
+
+**Gates.**
+- `git diff main -- jaccpot/` empty.
+- `setup_env.sh` end to end on a fresh HoreKa-layout root (`stage_data.sh` into it: 26 files, 12.4 GB, sha256 ok):
+  rc 0 in 255 s; exact wheels, `pip check` clean, the CUDA plugin in the venv, the clones at their pins, the
+  pre-#104 arm.
+- `submit_all.sh --dry-run --all`: 25 sbatch lines (account, partition, nodes 1 / 2 / 4, tasks per node 1 / 4,
+  `--time`, exports, every job `afterok` on the preflight) plus a4's IC job, 21 arrays and summary; worst case 136
+  node-hours for the default set.
+- **CPU smoke** (`SMOKE=1`, N 2048-8192, the setup_env root, forced CPU devices, multi-process steps as local
+  processes on gloo; streams in parallel as H1 ran them, each job exactly as the SMOKE loop runs it; run `h2smoke`):
+  - the preflight: **20/20 entries ok** (37,648 s; auto's entry alone ~2.5 h);
+  - every job rc 0 with no FAILED row: hh4a 864 s, hh4c 1222 s (2-device mesh: owners [0, 0, 1], rows migrated,
+    a galaxy-caps re-plan), pins, hh, hh3, s1b (its 8 FAILED lines are the GPU kernels it times, failing on the CPU
+    by design), m1_node1/2, scaling_a (6669 s), m2g_node1 (4832 s) / node2, scaling_mp, mesc_node1/2, m3_node1/4
+    (again after the m3 fix: 885 / 591 s), scaling_b (7495 s), escaper, a1, a3, a4 (4629 s), grad (10,164 s),
+    forward (3476 s), mgrad (19,921 s), auto (24,177 s: one row per argument pattern, the level-8 seggrad row
+    13,926 s). `submit_all.sh`'s own SMOKE loop (stream A) ended `failed: none`; the memory guard never fired.
+- **GPU preflight** (local shared cards via `on-free-card`, functional only, no timing claims; `H0_LOCAL_SRUN=1`):
+  **20/20 entries ok** -- on card 6: pins, grad (step / nested / offload at 2e5), s1b, auto, forward (with
+  `vgrad`), a3, a4, escaper, a1, hh, hh3, hh4a; on two cards: scaling, scaling_mp, mgrad, m1, m2g, mesc, hh4c (the
+  mesh over 2 GPUs: clusters on both devices, rows migrated, 3 stripped, no re-plan, ~1 GB per card) and m3.
+  It found one real defect: `bench/m3_checkpoint_io.py` was the only multi-GPU bench without the NCCL
+  ragged-exchange flags (XLA's one-shot kernel; the library warns it is 4-6x slower). The first m3 entry sat for
+  61 min (rank 0 spinning, rank 1 asleep, GPUs idle) and I stopped it; with the flags it passed in 554 s. The m3
+  bench and the new hybrid bench now also let py-spy read their stacks (`ptrace_scope` 1 refused it here).
+- jaccpot CI: `test_shards.py check` rc 0; the bench-tooling shard (CI's selection) 157 passed; the top-level
+  `tests/unit` guards with `JACCPOT_RUNTIME_TYPECHECK=1` rc 0 (543 passed); pre-commit clean on every touched file.
+
+**Open issues.**
+- `site.env`: `H0_ACCOUNT` / `H0_ROOT` are placeholders (submit refuses until set); `dev_accelerated` for the
+  preflight, `--mem=0` and the partition name `accelerated` are still unverified on HoreKa (as in H0/H1).
+- The multi-process steps inside an allocation (scaling_mp, m1, m2g, mesc, m3) follow M2G's pattern, untested on
+  SLURM; the preflight's entries test it on the first node before any other node-hours are spent.
+- hh4c's walls are dominated by the start's prepare and compiles (HH4c: every start and re-plan re-prepares
+  `FusedMeshClustersForce`); its 2e8 row is a ceiling probe that may fail on 40 GB cards (recorded either way).
+  hh4a and hh4c's expected walls (2-3 h, 3-4 h) are estimates: no row has run on a dedicated node.
+- The two inert `JACCPOT_STATIC_STRICT_*` variables the vendored harness sets (removed in X6) are harmless.
