@@ -95,7 +95,7 @@ the batch step.
 
 | job | nodes x tasks | what it measures | rows | expected wall | `--time` |
 | --- | --- | --- | --- | --- | --- |
-| `preflight` | 1 x 4 | the environment (4 GPUs, the venv's plugin, a GPU op, srun), then one tiny row (2e5) of every entry point below (20 entries, one per job family; the multi-process ones as srun steps; hh4c's mesh over the node's four cards in one process); a broken entry is recorded in `preflight/status/` and its job exits at once | 20 entries | 45-75 min | 2:00 |
+| `preflight` | 1 x 4 | the environment (4 GPUs, the venv's plugin, a GPU op, srun), then one tiny row (2e5) of every entry point below (24 entries, one per job family, the four `paper_*` ones included; the multi-process ones as srun steps; hh4c's mesh over the node's four cards in one process); a broken entry is recorded in `preflight/status/` and its job exits at once | 24 entries | 50-80 min | 2:00 |
 | `pins` | 1 x 1 | **L1** (8e6 clipped Plummer step), **L2** (1e8 step), **L3** (25M disc + bulge step + force rel-L2) on one card (`bench/dce_pins.py`), an **A-vs-A control**, and yggdrax **#104's extra cummax at 1e8** (L2 on main (A) vs the pre-#104 partition (B), A B A B A); `dce_pins compare` verdicts | 9 records | ~1.3 h | 3:00 |
 | `auto` | 1 x 1 | `cell_min_level="auto"` vs the galaxy preset's level 8 on mimirax's S10 bench (`seg_<N>_auto_adj` / `seg_<N>_adj`, `pre_<N>_fc1_auto` / `pre_<N>_fc1`) at 1e5, 1e6, 1e7, each pair A B B A | 24 | ~1.5 h | 3:00 |
 | `s1b` | 1 x 1 | S1b's particle-major L2P, Mosaic GPU vs Triton-Pallas (`s1b_mosaic_l2p.sbatch`): 2e6 and 2.5e7 disc, 1e8 Plummer | 3 sizes x 3 kernels | ~1 h | 2:00 |
@@ -123,7 +123,8 @@ the batch step.
 | `a4` | arrays | the A4 accuracy suite (delegated to `bench/slurm/a4/submit.sh`, its README has the ladders): an IC job (CPU partition, agama), one job array per ladder and tier (1-card tier: one A100 per rung; node tier: one exclusive node per rung), the summary; afterok the preflight | 53 + 21 rungs | see below | per ladder |
 
 The per-track READMEs (`bench/slurm/{m1,m2g,mesc,a4,m3}/README.md`) say what each arm measures and what to look
-for; their scripts are what these jobs run.
+for; their scripts are what these jobs run. The six `paper_*` jobs (the Jaccpot I paper's figures) are not in the
+default set: `submit_all.sh --paper` (section "Jaccpot I paper jobs" below).
 
 ## The node-hour budget
 
@@ -161,6 +162,104 @@ and M5 (the multi-node bring-up) wait on the multi-process and multi-node number
 The older single-node core (~25 node-hours) still answers the single-node questions:
 `--only scaling_a,scaling_mp,m2g_node1,m2g_node2,a3,forward,auto,pins`
 
+## Jaccpot I paper jobs
+
+The paper (`jaccpot-paper-i`, REBASE_PLAN step B) is measured on THIS bundle's checkout (the latest main, TB
+2026-11-27), and its sizes are **ladders** probed up to the largest N a card, a node or the allocation holds, not
+fixed points: a rung that does not fit is recorded as a failed (invalid) point, not hidden. Six jobs, all outside
+the default set:
+
+```bash
+bash bench/slurm/h0/submit_all.sh --paper --dry-run   # the six + the preflight; worst-case node-hours
+bash bench/slurm/h0/submit_all.sh --paper             # submit them (afterok the preflight)
+bash bench/slurm/h0/submit_all.sh --only paper_card_fwd,paper_scaling_node1   # a subset
+PAPER_MAX_N=4e8 bash bench/slurm/h0/submit_all.sh --only paper_card_fwd       # a knob (exported to the job)
+```
+
+Every paper job runs each bench in its own process (`jobs/_paper.sh` `paper_step`: one log per step in
+`<job>/logs/`, a FAILED line when a step fails, the job goes on; a resubmission into the same run skips the steps
+that finished) and writes the bench's artifact under `<job>/results/` in the layout of `bench/results/`. The
+single-card jobs take the node's first card (the others idle: a timing needs a free card and a quiet host) and
+pass `--gpu-select none` (the node is exclusive, SLURM sets the cards; autocvd is for shared machines).
+
+| job | nodes x tasks | figures (bench) | ladders (defaults) | expected wall (ESTIMATE) | `--time` |
+| --- | --- | --- | --- | --- | --- |
+| `paper_card_fwd` | 1 x 1 | fig04 `scaling/wallclock`, fig05 `scaling/interaction_counts`, fig06 `scaling/stage_breakdown`, capacity `scaling/capacity` (one N per process), fig03 `validation/mac_comparison` (25M disc + bulge, eps and theta sweeps), fig07 `scaling/gpu_vs_cpu_speedup` (this card, then the node's CPU, then `--pair`) | 1e4, 3e4 ... 1e8, 1.9e8 (fig04/05); 1e6, 2.5e7, 1e8 (fig06); 1e6 ... 1.9e8 (capacity, then merged); 1e4-1e6 (fig07; CPU arm to 1.3e5) | ~5 h | 10:00 |
+| `paper_card_grad` | 1 x 1 | fig12 `differentiability/autodiff_overhead` (fp32, step + fixed-topology arms + jvp; one N per process), fig13 `differentiability/grad_correctness` (fp64, N 4096), fig16 `payoff_static/gradient_cost_vs_nparams` (fp64) | fig12 1e5, 3e5 ... 3e7, 1e8; fig16 1024 ... 3.4e7, 1e8 (P = 3N to 3e8) | ~5.5 h | 12:00 |
+| `paper_card_payoff` | 1 x 1 | figs 17-18 `payoff_static/reconstruction_runs` (the full sweep, 240 iterations), fig19 `payoff_static/topology_switching` | 16384, 131072 (17-18); 4096, 32768, 262144 (19): the benches' paper runs | ~6 h | 12:00 |
+| `paper_mgpu_node1` | 1 x 1 (one process drives k cards) | fig11 `multigpu/load_balance`, fig10 `multigpu/comm_overhead` (2, 4 cards), fig12's mesh point (`autodiff_overhead --mode mesh`, 2, 4 cards), fig20 `payoff_static/multigpu_scaling` (1, 2, 4 cards, one count per process, each with `distributed_caps_probe`'s `--caps`, + the ceiling arm; merged) | 4e6 per card (10, 11); 3e7, 1e8 (12 mesh); fit N 262144, ceiling 2^20 ... 2^26 (20) | ~5 h | 10:00 |
+| `paper_scaling_node1` | 1 x 1 | figs 08, 09: the matrix's strong and weak tiers (`multigpu_scaling_matrix.py --strong-sizes / --weak-per-card`), then `bench/multigpu/from_matrix.py` | strong: disc 2.5e7, Plummer 1e7, 6e7, 1.9e8 (both MACs; 1 card = one-device mesh + solo), weak 4e6, 1.6e7, 6e7 per card; 1, 2, 4 cards (41 rows) | ~5.5 h | 12:00 |
+| `paper_scaling_mn` | 4 x 4 (`PAPER_MN_NODES`) | multi-node points of figs 08, 09: the matrix's mp tier (`multiprocess_gate.py run`, the production runner; N processes x 1 GPU over up to 4 nodes, next to one process on k <= 4 cards), then `from_matrix.py` | strong Plummer 2.5e8 (from 4 cards), 1e9 (16 cards); weak 1.6e7, 6e7 per card; 1, 2, 4, 8, 16 cards; `dehnen_error`, 1 repetition (19 rows) | ~4 h | 8:00 |
+
+**Node-hours, ESTIMATES** (nobody has run these on HoreKa; the walls come from the local per-row costs of the
+same benches, compile-dominated at small N): expected ~43 (fwd 5, grad 5.5, payoff 6, mgpu 5, scaling_node1 5.5,
+scaling_mn 16 = 4 nodes x 4 h), at most 90 with the preflight if every job hit its `--time`
+(`submit_all.sh --paper --dry-run`). `paper_scaling_mn`'s 1-, 2- and 4-card rows hold all four nodes while they use
+one: `PAPER_MN_CARDS=8,16` keeps only the multi-node rows (~1.75 h, ~7 node-hours), the 1-4 card mp points then
+come from the default set's `scaling_mp` (Plummer 8e6 / 4e6 per card) or a second, one-node submission
+(`PAPER_MN_NODES=1 PAPER_MN_CARDS=1,2,4`). The three single-card jobs each hold a whole 4-card node for one card
+(the bundle's rule: exclusive nodes, a quiet host); that is ~16 of the ~43 node-hours.
+
+**The ladders' tops are environment variables** (exported through `--export=ALL`), each defaulting to what a
+40 GB A100 holds:
+
+| variable | default | why that value |
+| --- | --- | --- |
+| `PAPER_MAX_N` | 1.9e8 | one card's forward ceiling (the production tables' row; ~200-280 B/particle at the step's device peak). H100-94GB / H200-141GB: ~4e8 / ~6e8 |
+| `PAPER_MIN_N`, `PAPER_STAGE_N`, `PAPER_CAPACITY_MIN_N`, `PAPER_FIG03_N`, `PAPER_FIG07_N`, `PAPER_FIG07_CPU_MAX_N` | 1e4; 1e6,2.5e7,1e8; 1e6; 25e6; 1e4,1e5,1e6; 131072 | the ladder's bottom, fig06's points (capped at `PAPER_MAX_N`), capacity's fit range, the reference row's 25M disc, fig07's rows and its interpreted CPU arm's cap |
+| `PAPER_GRAD_MAX_N` | 1e8 | the one-card gradient ceiling: ~150 B/particle of temporaries on top of the forward (S8: 149.4 B/p at 1e8) |
+| `PAPER_FIG16_MAX_N` | 1e8 | fig16 is fp64; the bench's own ladder top (P = 3e8); 2e8 and 3e8 are on its list for larger cards |
+| `PAPER_FIG17_N`, `PAPER_FIG19_N` | 16384,131072; 4096,32768,262144 | the benches' paper runs; REBASE_PLAN's "larger N" for 17-18 is `PAPER_FIG17_N=131072,1048576` (the docstring's way) |
+| `PAPER_MGPU_PER_CARD`, `PAPER_MGPU_CARDS` | 4000000; 2,4 | figs 10-11 at the weak tier's per-card N |
+| `PAPER_MESH_GRAD_N`, `PAPER_MESH_GRAD_CARDS` | 3e7,1e8; 2,4 | 1e8 is the paper's mesh point; at 2 cards it is 5e7 per card of gradient (~325 B/particle): a failure there is recorded |
+| `PAPER_FIG20_N`, `PAPER_FIG20_CARDS`, `PAPER_FIG20_CEILING` | 262144; 1,2,4; 1048576,4194304,16777216,67108864 | the bench's fit N; 8 cards would need two nodes, which the one-process mesh cannot drive; the ceiling arm records where it fails (out of memory = the ceiling) |
+| `PAPER_STRONG_MAX_N` | 1.9e8 | the single-card lane's ceiling; the one-device mesh fails there (recorded) and the solo row reads the smallest card count's dump |
+| `PAPER_WEAK_MAX_PER_CARD` | 6e7 | the mesh's per-card ceiling on 40 GB, ~6-7e7 (scaling_a's memory tier climbs to the extrapolated 6.9e7; m3_node4: 1.25e8 per card is past it) |
+| `PAPER_STRONG_SIZES`, `PAPER_WEAK_PER_CARD`, `PAPER_SCALING_CARDS`, `PAPER_SCALING_MACS` | the table above | the whole lists (`ic:N[@K]`: from K cards up) |
+| `PAPER_MN_STRONG_MAX_N` | 1e9 | 16 x 6.25e7, the per-card ceiling on all 16 cards; with more nodes raise it with them |
+| `PAPER_MN_WEAK_MAX_PER_CARD` | 6e7 | the same per-card ceiling |
+| `PAPER_MN_NODES`, `PAPER_MN_CARDS`, `PAPER_MN_STRONG`, `PAPER_MN_WEAK_PER_CARD`, `PAPER_MN_MACS`, `PAPER_MN_REPS`, `PAPER_MN_ROW_TIMEOUT` | 4; 1,2,4,8,16; plummer:2.5e8@4,plummer:1e9@16; 1.6e7,6e7; dehnen_error; 1; 10800 | the allocation (16 cards at 4 nodes; more nodes: raise `PAPER_MN_NODES` and add 32, 64 to the cards) |
+
+Host memory at 1e9: every process of the mp tier draws the WHOLE Plummer IC (~200 B/particle at the draw's peak,
+measured) and keeps its range, so four processes of a node drawing 1e9 at once would need ~800 GB. The matrix
+therefore passes `--serial-ic` to mp rows of 4e8 particles and more (a node's processes draw one at a time; 1e9
+then takes ~4 x 3.5 min) and `--no-save` to rows of 1e8 and more (no first-repeat gather, no ~40 GB of `.npy`).
+
+**The artifacts** (`collect.sh` gathers every paper job's `results/` into `RUN/paper_results/`, in the layout of
+`bench/results/`, inside the tarball):
+
+| artifact (`paper_results/` = `bench/results/`) | job | figure |
+| --- | --- | --- |
+| `scaling/wallclock_vs_n.json`, `scaling/interaction_counts.json`, `scaling/stage_breakdown.json` | paper_card_fwd | 04, 05, 06 |
+| `scaling/capacity_n<N>.json` (one per N) and `scaling/capacity.json` (`capacity.py --merge-from`: the largest-N fit over all of them) | paper_card_fwd | 04b (`fig_04b_capacity` reads `scaling/capacity*.json`, keyed on N) |
+| `validation/mac_comparison.json` | paper_card_fwd | 03 |
+| `scaling/per_step_gpu.json`, `scaling/per_step_cpu.json`, `scaling/gpu_vs_cpu.json` | paper_card_fwd | 07 (a table row) |
+| `differentiability/autodiff_overhead_n<N>.json` (one per N) | paper_card_grad | 12 (the notebook merges every `autodiff_overhead*.json`) |
+| `differentiability/grad_correctness.json` | paper_card_grad | 13 |
+| `density_reconstruction/gradient_cost_vs_nparams.json` | paper_card_grad | 16 |
+| `density_reconstruction/reconstruction_runs.json`, `density_reconstruction/topology_switching.json` | paper_card_payoff | 17-18, 19 |
+| `multigpu/load_balance.json`, `multigpu/comm_overhead.json` | paper_mgpu_node1 | 11, 10 |
+| `differentiability/autodiff_overhead_mesh_<k>c_n<N>.json` | paper_mgpu_node1 | 12's mesh point |
+| `density_reconstruction/multigpu_scaling.json` (merged; per count `multigpu_scaling_<k>c.json`, `distributed_caps_probe_<k>.json`) | paper_mgpu_node1 | 20 |
+| `multigpu/strong_scaling.json`, `multigpu/weak_scaling.json` | paper_scaling_node1 | 08, 09 |
+| `multigpu/strong_scaling_mn.json`, `multigpu/weak_scaling_mn.json` (mp records: `lane` `mesh_runner`, `launch` sp / mp, `ranks`, `nodes`, `series` `<IC><N>_<mac>_<sp\|mp>`) | paper_scaling_mn | 08, 09's multi-node points (the notebooks read every `multigpu/strong_scaling*.json` / `weak_scaling*.json`, keyed on interconnect, series, lane, cards) |
+
+On the development machine, after unpacking the tarball, either point the notebooks at it
+(`JACCPOT_PAPER_RESULTS_ROOT=<run id>/paper_results`, read by `examples/jaccpot_paper/common/jsonio`) or copy it
+into the paper branch's checkout (`cp -R <run id>/paper_results/. bench/results/`; `export_to_paper_repo.py` and
+the notebooks read `bench/results/` by default; the paths are `build_notebooks.py`'s). A point is plottable only
+when its record says `valid` (a failed rung, a contended card or a CPU smoke is kept with its `invalid_reasons`).
+
+The CPU smoke covers them (`SMOKE=1 ... submit_all.sh --only paper_card_fwd`, one job at a time): each runs its
+benches' own CPU smokes (`tests/unit/test_bench_smoke.py`'s arguments, the bundle's smoke shim inert for the
+single-card benches), the matrices at 2048 particles (`paper_scaling_mn` as two-"node" steps of one CPU device
+each, through `local_srun.py`, including a `--serial-ic` row). Measured on an M1 laptop (2026-11-27, CPU smoke):
+fwd ~7 min, grad ~5 min, payoff ~5 min, scaling_node1 ~8 min, mgpu ~1.9 h (the 2-device mesh gradient of fig12
+compiles for ~90 min on XLA:CPU). The two-process mp row did not finish on that laptop: gloo bound the
+hostname's DHCP address and the first cross-process all-gather timed out (30 min), with and without
+`--serial-ic`; the serial draw's turn files were written and both processes entered the runner. Run that smoke on a
+Linux host (as H2 did for `scaling_mp`).
+
 ## Reading `SUMMARY.md`
 
 1. **Provenance and job status**: one line per job (status done / skipped / INCOMPLETE / not run, node, GPU,
@@ -182,6 +281,8 @@ The older single-node core (~25 node-hours) still answers the single-node questi
 6. **9. The jobs added since H1**: the rows of hh, hh3, hh4a and hh4c as tables (hh4a: the internal shares
    fixed vs adaptive; hh4c: the start's and the first segment's walls, the steady step per card count, the stripped stars, each
    card's peak) and M3's `SUMMARY.md` for m3_node1 / m3_node4.
+7. **10. The Jaccpot I paper jobs**: per paper job, the steps done and not done; every artifact under
+   `paper_results/` with its valid-record count.
 
 `rows.jsonl` has one JSON object per row with its job's provenance; the lead compares those with the local
 numbers.
@@ -224,8 +325,8 @@ in their reports and in `docs/production_2026-11.md`.
 | `stage_data.sh` | copies the data from the development machine (`--no-big`: the small part) |
 | `env.sh` | the run environment every job sources (`h0_paths`, `h0_provenance`, the data paths) |
 | `submit_all.sh` | submits the jobs (`--list`, `--dry-run`, `--only`, `--all`, `H0_SERIAL`, `H0_RUN_ID`, `SMOKE=1`) |
-| `jobs/*.sh` | the job scripts (`_prologue.sh`: environment, provenance, the preflight gate, the data check) |
-| `collect.sh`, `summarize.py` | the tarball and `SUMMARY.md` / `rows.jsonl` |
+| `jobs/*.sh` | the job scripts (`_prologue.sh`: environment, provenance, the preflight gate, the data check; `_paper.sh`: the paper jobs' steps, ladders and results layout) |
+| `collect.sh`, `summarize.py` | the tarball, `paper_results/` and `SUMMARY.md` / `rows.jsonl` |
 | `provenance.py` | the provenance header |
 | `local_reference.json` | the local single-card L pins the sanity row compares with |
 | `harness/` | the vendored Odisseo bench harness |

@@ -30,10 +30,12 @@ the matrix itself. A row whose JSON exists is skipped (``--redo`` reruns it), so
 interrupted run continues. ``--convert`` runs ``bench/multigpu/from_matrix.py``
 afterwards (``bench/results/multigpu/{strong,weak}_scaling.json``).
 
-On HoreKa nothing here is needed: the bundle's job ``scaling_a`` already runs the
-strong and weak tiers (``bench/slurm/h0/jobs/scaling_a.sh``, out-dir
-``$H0_RUN/scaling_a/matrix``, provenance in ``$H0_RUN/scaling_a``); convert it with
-``python -m bench.multigpu.from_matrix --matrix-dir $H0_RUN/scaling_a/matrix``.
+On HoreKa nothing here is needed: the bundle's job ``paper_scaling_node1`` runs the
+strong and weak tiers as the paper's size ladders and converts them
+(``bench/slurm/h0/jobs/paper_scaling_node1.sh``, out-dir
+``$H0_RUN/paper_scaling_node1/matrix``), job ``paper_scaling_mn`` the mp tier over
+several nodes; job ``scaling_a``'s default rows convert the same way
+(``python -m bench.multigpu.from_matrix --matrix-dir $H0_RUN/scaling_a/matrix``).
 
 Usage
 -----

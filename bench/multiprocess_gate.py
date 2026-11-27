@@ -21,7 +21,20 @@ process (the first includes the compiles; the others are the warm timing).
 Process 0 saves the final state, acceleration and owner by id of the first
 repeat (``state.npy`` ...); every process writes ``result_p<rank>.json``
 (walls per run and per edge, peak bytes of its cards, the SLURM and CUDA
-environment it saw, the edges' diagnostics).
+environment it saw, the edges' diagnostics, its pid and the compute processes
+``nvidia-smi`` lists on its node before and after: ``smi_apps_before`` /
+``smi_apps_after``, so a reader can tell whether a foreign process shared a card).
+
+``--no-save`` (the scaling matrix passes it to mp rows of 1e8 particles and more):
+no gather and no ``.npy`` arrays (``compare`` then has nothing to read).
+
+``--serial-ic`` (the scaling matrix passes it to mp rows of 4e8 particles and more):
+every process draws the WHOLE IC and keeps its id range, and the Plummer draw peaks
+at ~200 B per particle per process, so four processes of a node drawing 1e9 at once
+would need ~800 GB of host memory. With the flag a node's processes draw one at a
+time (``SLURM_LOCALID`` order, turns passed through files in ``--out``), keep a copy
+of their range, free the rest, and then wait for every process of the step (files
+too: no collective runs before the runner's) -- the same particles, drawn in turn.
 
 ``compare A B`` prints, per array, how many elements differ bit for bit between
 two arms' outputs, and whether the edges' diagnostics are equal. Run every arm
@@ -93,6 +106,17 @@ def _args() -> argparse.Namespace:
     )
     run.add_argument("--repeats", type=int, default=2)
     run.add_argument("--no-migrate", action="store_true")
+    run.add_argument(
+        "--no-save",
+        action="store_true",
+        help="skip the first repeat's gather and its state / acceleration / owner .npy "
+        "(no compare possible; at 1e9 they are ~40 GB on disk and a full gather per process)",
+    )
+    run.add_argument(
+        "--serial-ic",
+        action="store_true",
+        help="mp arm: a node's processes draw the IC one at a time (host memory)",
+    )
     run.add_argument("--deterministic", action="store_true")
     col = sub.add_parser("collectives")
     col.add_argument("--arm", choices=("sp", "mp"), required=True)
@@ -153,6 +177,51 @@ def _smi() -> str:
         ).stdout
     except Exception as exc:  # diagnostics only
         return f"nvidia-smi failed: {exc!r}"
+
+
+def _smi_apps():
+    """The compute processes on this node's cards (pid, card uuid, MiB), or None."""
+    try:
+        out = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-compute-apps=pid,gpu_uuid,used_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except Exception:  # diagnostics only: no nvidia-smi (the CPU smoke)
+        return None
+    if out.returncode != 0:
+        return None
+    apps = []
+    for line in out.stdout.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) == 3 and parts[0].isdigit():
+            apps.append({"pid": int(parts[0]), "gpu_uuid": parts[1], "mib": parts[2]})
+    return apps
+
+
+def _turn_dir() -> tuple:
+    """``(directory, token)`` of this step's ``--serial-ic`` turn files."""
+    token = ".".join(
+        os.environ.get(k, "0")
+        for k in ("SLURM_JOB_ID", "SLURM_STEP_ID", "JAX_COORDINATOR_PORT")
+    )
+    path = os.path.join(ARGS.out, ".ic_turns")
+    os.makedirs(path, exist_ok=True)
+    return path, token
+
+
+def _wait_for(paths: list, what: str, timeout_s: float = 4 * 3600.0) -> float:
+    begun = time.perf_counter()
+    while not all(os.path.exists(p) for p in paths):
+        if time.perf_counter() - begun > timeout_s:
+            raise SystemExit(f"--serial-ic: timed out waiting for {what}")
+        time.sleep(2.0)
+    return time.perf_counter() - begun
 
 
 def _plummer(num: int, seed: int) -> tuple:
@@ -251,20 +320,58 @@ def run() -> None:
         "steps": ARGS.steps,
         "dt": dt,
         "smi_before": _smi(),
+        "pid": os.getpid(),
+        "smi_apps_before": _smi_apps(),
         "runs": [],
     }
+    serial = bool(ARGS.serial_ic) and mp.is_multiprocess()
+    record["serial_ic"] = serial
+    record["saved_arrays"] = not ARGS.no_save
     t0 = time.perf_counter()
-    if ARGS.ic == "disc":
-        state, mass, g, soft = _disc(num)
-    else:
-        state, mass = _plummer(num, seed=11)
-        g, soft = 1.0, (1e-3 if ARGS.softening is None else ARGS.softening)
-    record.update(G=g, softening=soft)
-    if mp.is_multiprocess():
-        lo, hi = mp.local_id_range(num, mesh)
-        s, m = mp.ProcessLocalParticles(state[lo:hi], mass[lo:hi], num), None
-    else:
-        s, m = state, mass
+    if serial:
+        # this node's processes draw in SLURM_LOCALID order (the module docstring)
+        turns, token = _turn_dir()
+        host, local = socket.gethostname(), int(os.environ.get("SLURM_LOCALID", "0"))
+
+        def mark(rank: int) -> str:
+            return os.path.join(turns, f"{host}.{token}.turn{rank}")
+
+        if local > 0:
+            record["ic_wait_turn_s"] = _wait_for(
+                [mark(local - 1)], f"local process {local - 1}'s draw"
+            )
+    try:
+        if ARGS.ic == "disc":
+            state, mass, g, soft = _disc(num)
+        else:
+            state, mass = _plummer(num, seed=11)
+            g, soft = 1.0, (1e-3 if ARGS.softening is None else ARGS.softening)
+        record.update(G=g, softening=soft)
+        if mp.is_multiprocess():
+            lo, hi = mp.local_id_range(num, mesh)
+            if serial:
+                # copies: the whole draw is freed before the next process draws
+                local_rows = np.array(state[lo:hi]), np.array(mass[lo:hi])
+                del state, mass
+                state, mass = local_rows
+                s, m = mp.ProcessLocalParticles(state, mass, num), None
+            else:
+                s, m = mp.ProcessLocalParticles(state[lo:hi], mass[lo:hi], num), None
+        else:
+            s, m = state, mass
+    finally:
+        if serial:
+            # passed on even when this draw failed (the step fails, nobody hangs)
+            open(mark(local), "w").close()
+    if serial:
+        open(os.path.join(turns, f"drawn.{token}.p{me}"), "w").close()
+        record["ic_wait_all_s"] = _wait_for(
+            [
+                os.path.join(turns, f"drawn.{token}.p{p}")
+                for p in range(jax.process_count())
+            ],
+            "every process's draw",
+        )
     record["ic_s"] = time.perf_counter() - t0
     del state, mass
     runner = _runner(mesh, g, soft)
@@ -288,7 +395,7 @@ def run() -> None:
                 "retries": [int(r.retries) for r in res.handle.reports],
             }
         )
-        if repeat == 0:
+        if repeat == 0 and not ARGS.no_save:
             got = dict(res.handle.gather(), state=res.state)
             if me == 0:
                 os.makedirs(ARGS.out, exist_ok=True)
@@ -302,6 +409,7 @@ def run() -> None:
         for d in jax.local_devices()
     ]
     record["smi_after"] = _smi()
+    record["smi_apps_after"] = _smi_apps()
     _write(f"result_p{me}.json", record)
     if mp.is_multiprocess():
         jax.distributed.shutdown()

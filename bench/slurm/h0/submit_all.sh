@@ -8,7 +8,9 @@
 #   bash bench/slurm/h0/submit_all.sh --only a4      # the A4 accuracy suite (not in the default set: it needs
 #                                                    # A4_AGAMA_PY in bench/slurm/a4/site.env; A4_ARGS passes
 #                                                    # options to bench/slurm/a4/submit.sh, e.g. "--tier 1card")
-#   bash bench/slurm/h0/submit_all.sh --all          # the default set and a4
+#   bash bench/slurm/h0/submit_all.sh --paper        # only the Jaccpot I paper's jobs (paper_*, after the preflight;
+#                                                    # README "Jaccpot I paper jobs": ladders, env knobs, node-hours)
+#   bash bench/slurm/h0/submit_all.sh --all          # the default set, the paper jobs and a4
 #   H0_SERIAL=1 bash bench/slurm/h0/submit_all.sh    # one job at a time: each afterany the previous
 #   H0_RUN_ID=20261110-0900 bash ...                 # resubmit into an existing run: rows already there
 #                                                    # are skipped, so a job that ran out of time resumes
@@ -36,19 +38,21 @@ DRY=0
 LIST=0
 ONLY=
 ALL=0
+PAPER=0
 while [ $# -gt 0 ]; do
   case $1 in
     --dry-run) DRY=1 ;;
     --list) LIST=1 ;;
     --only) ONLY=$2; shift ;;
     --all) ALL=1 ;;
+    --paper) PAPER=1 ;;
     -h | --help) sed -n '2,23p' "$0"; exit 0 ;;
     *) echo "submit_all: unknown argument $1" >&2; exit 2 ;;
   esac
   shift
 done
 
-# name | nodes | tasks per node | --time | default set? | what
+# name | nodes | tasks per node | --time | default set? (yes / no / paper: --paper) | what
 # (README.md has the expected wall times; the limits leave ~1.5-2x headroom). Jobs with several tasks per node
 # start their multi-process steps with srun inside the allocation (the single-process steps run in the batch
 # step). "a4" is delegated to bench/slurm/a4/submit.sh (its own IC job and job arrays, afterok the preflight).
@@ -80,13 +84,20 @@ JOBS=(
   "m3_node1|1|$G|02:00:00|yes|M3: sharded checkpoint I/O per rank at 1e8, elastic 4 -> 2/1 GPUs + chaining"
   "m3_node4|4|$G|02:00:00|yes|M3: sharded checkpoint I/O per rank at 1e9 on 16 GPUs, elastic 16 -> 12/8"
   "a4|-|-|per ladder|no|A4 accuracy suite: IC job (CPU) + one array per ladder and tier + summary"
+  # the Jaccpot I paper (README "Jaccpot I paper jobs"; --paper): ladders to the largest N a card / node holds
+  "paper_card_fwd|1|1|10:00:00|paper|Jaccpot I figs 03-07 + capacity, one card: ladders 1e4 ... PAPER_MAX_N (1.9e8)"
+  "paper_card_grad|1|1|12:00:00|paper|Jaccpot I figs 12, 13, 16, one card: gradient ladders to PAPER_GRAD_MAX_N (1e8)"
+  "paper_card_payoff|1|1|12:00:00|paper|Jaccpot I figs 17-19, one card: reconstruction fits, topology switching"
+  "paper_mgpu_node1|1|1|10:00:00|paper|Jaccpot I figs 10, 11, 12 (mesh), 20 on 1/2/4 cards"
+  "paper_scaling_node1|1|1|12:00:00|paper|Jaccpot I figs 08-09: matrix strong + weak ladders on 1/2/4 cards"
+  "paper_scaling_mn|${PAPER_MN_NODES:-4}|$G|08:00:00|paper|Jaccpot I multi-node: matrix mp tier ladders on 1-16 cards"
 )
 
 if [ "$LIST" = 1 ]; then
-  printf '%-11s %5s %6s %10s %7s  %s\n' job nodes tasks --time default what
+  printf '%-19s %5s %6s %10s %7s  %s\n' job nodes tasks --time default what
   for spec in "${JOBS[@]}"; do
     IFS='|' read -r name nodes tasks limit def what <<< "$spec"
-    printf '%-11s %5s %6s %10s %7s  %s\n' "$name" "$nodes" "$tasks" "$limit" "$def" "$what"
+    printf '%-19s %5s %6s %10s %7s  %s\n' "$name" "$nodes" "$tasks" "$limit" "$def" "$what"
   done
   exit 0
 fi
@@ -127,6 +138,7 @@ echo "# HoreKa bundle run $RUN_ID -> $H0_RUN (jaccpot $(git -C "$H0_JACCPOT" rev
 selected() {  # name default
   if [ "$1" = preflight ]; then return 0; fi
   if [ -n "$ONLY" ]; then [[ ",$ONLY," == *",$1,"* ]]; return; fi
+  if [ "$PAPER" = 1 ] && [ "$ALL" = 0 ]; then [ "$2" = paper ]; return; fi
   [ "$2" = yes ] || [ "$ALL" = 1 ]
 }
 
@@ -140,8 +152,7 @@ if [ "${SMOKE:-}" = 1 ]; then
     if [ -f "$H0_RUN/$name/DONE" ]; then echo "=== SMOKE $name: done before, skipped"; continue; fi
     echo "=== SMOKE $name: $what  $(date -Is)"
     gpn=2
-    [ "$nodes" = 2 ] && gpn=1
-    [ "$nodes" = 4 ] && gpn=1
+    case $nodes in 1 | -) ;; *) gpn=1 ;; esac
     start=$SECONDS
     if SMOKE=1 H0_JACCPOT=$H0_JACCPOT H0_RUN=$H0_RUN H0_JOB=$name H0_GPUS_PER_NODE=$gpn \
       bash "$H0_DIR/jobs/$name.sh" > "$H0_RUN/logs/$name.out" 2>&1; then
@@ -207,7 +218,7 @@ for spec in "${JOBS[@]}"; do
     --nodes="$nodes" --ntasks-per-node="$tasks" --gres="gpu:$H0_GPUS_PER_NODE" --exclusive --mem="$H0_MEM"
     --time="$limit" --output="$H0_RUN/logs/%x-%j.out" --chdir="$H0_JACCPOT"
     --export="ALL,H0_JACCPOT=$H0_JACCPOT,H0_RUN=$H0_RUN,H0_JOB=$name"
-    "${dep[@]}" $H0_SBATCH_EXTRA "$H0_DIR/jobs/$name.sh")
+    ${dep[@]+"${dep[@]}"} $H0_SBATCH_EXTRA "$H0_DIR/jobs/$name.sh")
   IFS=: read -r hh mm _ <<< "$limit"
   nodehours=$((nodehours + nodes * (10#$hh * 60 + 10#$mm)))
   if [ "$DRY" = 1 ]; then

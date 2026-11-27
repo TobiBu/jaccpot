@@ -157,6 +157,52 @@ if [ -s "$A1_BAR_RESTART" ] && [ -s "$A1_MERGER_RESTART" ]; then
 else
   skip_entry a1 "no data: the 1e8 restarts under $H0_DATA/big"
 fi
+# The Jaccpot I paper jobs (jobs/paper_*.sh): one tiny row of each bench family they call, on the first card
+# (paper_mgpu: the first two). Their scaling jobs run the matrix (entries scaling / scaling_mp above). The CPU
+# smoke uses the jobs' own smoke arguments and the benches' own CPU routes (the smoke shim inert, as
+# jobs/_paper.sh runs them; load_balance's driver adds the shim itself).
+paper_entry() {  # what: card | grad | payoff | mgpu
+  local x=(--seed 0 --gpu-select none) s=() c1=$FIRST_CARD c2
+  c2=$(echo "${CUDA_VISIBLE_DEVICES:-}" | cut -d, -f1-2)
+  [ "${SMOKE:-}" = 1 ] && s=(H0_SMOKE_CPU=0)
+  case $1 in
+    card)
+      local cap=(--n "$N" --fit-min-n 0)
+      [ "${SMOKE:-}" = 1 ] && cap+=(--no-grad)
+      env ${s[@]+"${s[@]}"} CUDA_VISIBLE_DEVICES="$c1" "$H0_PY" -m bench.scaling.wallclock --n "$N" --repeats 1 \
+        --warmup 0 --direct-max-n 4096 --accuracy-max-n 4096 --accuracy-targets 256 --fit-min-n 0 "${x[@]}" \
+        --json-out "$OUT/paper/wallclock.json" \
+        && env ${s[@]+"${s[@]}"} CUDA_VISIBLE_DEVICES="$c1" "$H0_PY" -m bench.scaling.capacity "${cap[@]}" "${x[@]}" \
+          --json-out "$OUT/paper/capacity.json" ;;
+    grad)
+      local g=(--n "$N" --reps 1 --arms step)
+      [ "${SMOKE:-}" = 1 ] && g=(--n 512 --order 2 --reps 2 --dtype float64 --arms step)
+      env ${s[@]+"${s[@]}"} CUDA_VISIBLE_DEVICES="$c1" "$H0_PY" -m bench.differentiability.autodiff_overhead "${g[@]}" \
+        "${x[@]}" --json-out "$OUT/paper/autodiff_overhead.json" ;;
+    payoff)
+      local p=(--n 4096 --tracers 256)
+      [ "${SMOKE:-}" = 1 ] && p=(--n 128 --tracers 32 --order 3 --leaf-size 16)
+      env ${s[@]+"${s[@]}"} CUDA_VISIBLE_DEVICES="$c1" "$H0_PY" -m bench.payoff_static.reconstruction_runs "${p[@]}" \
+        --iterations 2 --cases smoke --softenings 1e-2 --noise-fractions 0.0 --perturbers lmc_like "${x[@]}" \
+        --json-out "$OUT/paper/reconstruction_runs.json" ;;
+    mgpu)
+      local lb=(--per-device-n "$((N / 2))") mg=(--n 4096 --tracers 256 --iterations 2)
+      if [ "${SMOKE:-}" = 1 ]; then
+        lb=(--per-device-n 512 --mac dehnen)
+        mg=(--cpu-interpret --jit-within-epoch --n 128 --tracers 32 --iterations 2 --rebuild-cadence 2 --order 3
+          --leaf-size 16)
+      fi
+      env CUDA_VISIBLE_DEVICES="$c2" "$H0_PY" -m bench.multigpu.load_balance --ndevs 2 "${lb[@]}" \
+        --distributions plummer --segments 0 "${x[@]}" --json-out "$OUT/paper/load_balance.json" \
+        && env ${s[@]+"${s[@]}"} CUDA_VISIBLE_DEVICES="$c2" "$H0_PY" -m bench.payoff_static.multigpu_scaling \
+          --device-counts 2 "${mg[@]}" "${x[@]}" --json-out "$OUT/paper/multigpu_scaling.json" ;;
+  esac
+}
+mkdir -p "$OUT/paper"
+for what in card grad payoff mgpu; do
+  entry "paper_$what" bash -c "$(declare -f paper_entry); N=$N OUT=$OUT SMOKE=${SMOKE:-} H0_PY=$H0_PY \
+    FIRST_CARD=$FIRST_CARD paper_entry $what"
+done
 # the matrices and the others swallow a row's failure: look at their own records too
 for m in scaling scaling_mp mgrad; do
   grep -lE '"rc": ([1-9-]|"timeout")' "$OUT"/$m/*.smi.txt > /dev/null 2>&1 && echo "failed (a row's rc != 0)" > "$OUT/status/$m"

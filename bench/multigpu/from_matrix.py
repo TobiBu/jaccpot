@@ -4,12 +4,22 @@ The paper does not keep a multi-GPU harness of its own. Strong and weak scaling 
 measured by the library's scaling matrix (``bench/multigpu_scaling_matrix.py``: every
 row is ``bench/multigpu_segment_gate.py`` in a fresh process on the fused mesh lane,
 ``MeshSegmentRunner`` + ``FusedMeshForce``, ``preset="galaxy"``), which is also what
-the HoreKa bundle runs (``bench/slurm/h0``, job ``scaling_a``). This script reads a
-matrix ``--out-dir`` and writes
+the HoreKa bundle runs (``bench/slurm/h0``: jobs ``paper_scaling_node1`` and
+``paper_scaling_mn``, the paper's size ladders; ``scaling_a``, the default rows). This
+script reads a matrix ``--out-dir`` and writes
 
 * ``bench/results/multigpu/strong_scaling.json`` (rows ``strong_*``: fixed N on
   1 / 2 / 4 cards, plus the single-card lane's reference row ``*_solo``), and
 * ``bench/results/multigpu/weak_scaling.json`` (rows ``weak_*``: fixed N per card),
+
+and, when the run has them, the matrix's **mp tier** in the same two artifacts (rows
+``mp_*``: the production runner, ``bench/multiprocess_gate.py run``, as N processes x
+1 GPU -- ``launch`` ``mp``, possibly over several nodes -- or one process driving N
+GPUs -- ``launch`` ``sp``; a fixed total N goes to the strong artifact, an N per card
+(``...pc``) to the weak one). An mp record carries ``tier`` ``"mp"``, ``lane``
+``"mesh_runner"``, ``launch``, ``ranks``, ``nodes`` (distinct hosts of its ranks),
+``hosts`` and ``rep``, and its ``series`` ends in ``_sp`` / ``_mp``, so a multi-node
+point never merges with a one-node one,
 
 through ``examples/jaccpot_paper/common/jsonio``. It imports no device and measures
 nothing; every number in its output is read from the matrix's files.
@@ -40,6 +50,16 @@ What it reads, per row ``TAG``
     unless ``--device-kind`` / ``--interconnect`` say otherwise, in which case the
     artifact records that the label was asserted by the operator, not measured.
 
+``TAG/result_p<rank>.json`` (an mp-tier row)
+    One record per process of the step (``multiprocess_gate.py``'s ``run``): ``arm``,
+    ``processes``, ``devices`` (the global mesh), ``host``, ``pid``,
+    ``num_particles``, ``ic``, ``mac``, ``segments``, ``steps``, ``runs`` (per repeat:
+    ``wall_s``, ``edges`` with ``wall_s`` and ``diagnostics``, ``retries``),
+    ``peak_bytes`` of the process's cards, ``smi_apps_before`` / ``smi_apps_after``
+    (the node's compute processes). The gate writes it after its last repeat, so a
+    rank that failed has none. ``TAG.smi.txt`` and ``TAG.log`` are the matrix's, as
+    for a gate row; ``rows_mp.jsonl`` is its mp summary.
+
 Validity
 --------
 A point is plotted only when ``valid`` is true, and ``valid`` requires all of
@@ -57,6 +77,24 @@ A point is plotted only when ``valid`` is true, and ``valid`` requires all of
 
 ``capacity_ok``, ``contended`` and ``invalid_reasons`` are carried separately, so
 an overflowed point is visible in the artifact as the finding it is.
+
+An mp-tier row is valid under the same rules, read from its own records:
+
+* complete: every rank ``0 .. processes - 1`` wrote ``result_p<rank>.json`` (and the
+  matrix's return code is 0 when recorded), with a warm repeat (two runs or more);
+* the verdict held on every rank: the production runner raises when a segment's
+  capacities cannot be re-planned, so a written record ran every segment within its
+  plan (re-plans are counted in ``retries``); and no edge's energy row is blind
+  (``diagnostics.energy_ok`` false: the potential overflowed its plan). The gate
+  records no overflow bits; none are inferred;
+* the cards were free on every rank: the matrix's ``contended`` (the driver's node)
+  is false, and on every rank's node ``smi_apps_before`` / ``smi_apps_after`` list no
+  compute process but the step's own ranks there (node-wide: any foreign process on
+  the node counts). A rank without that record makes the load unknown: not plotted;
+* every rank ran on a GPU (``devices``).
+
+``step_s`` of an mp row is the matrix summary's: the median of the warm repeat's edge
+walls after the first (that segment starts the run) divided by ``steps``.
 
 Times
 -----
@@ -137,7 +175,12 @@ def _parse_args() -> argparse.Namespace:
         required=True,
         help="a bench/multigpu_scaling_matrix.py --out-dir (TAG.json, TAG.smi.txt)",
     )
-    p.add_argument("--tiers", default="strong,weak", help="which artifacts to write")
+    p.add_argument(
+        "--tiers",
+        default="strong,weak,mp",
+        help="which rows to convert: strong_* and weak_* (each its artifact), mp_* "
+        "(into both: fixed N -> strong, N per card -> weak)",
+    )
     p.add_argument("--strong-out", default=STRONG_OUT)
     p.add_argument("--weak-out", default=WEAK_OUT)
     p.add_argument(
@@ -426,14 +469,182 @@ def _row(
     return rec
 
 
+#: an mp-tier tag: ``mp_<IC><N>[pc]_<mac>_<k>c_<sp|mp>_<rep>``
+_MP_TAG = re.compile(r"^mp_(?P<base>.+)_(?P<k>\d+)c_(?P<arm>sp|mp)_(?P<rep>[a-h])$")
+
+
 def _series_key(rec: dict[str, Any]) -> str:
     """The matrix's own name of the row's series: its tag without tier and cards.
 
     ``strong_D2.5e7_de_4c`` -> ``D2.5e7_de`` (IC initial and N, MAC: ``de`` =
-    ``dehnen_error``, ``geo`` = ``dehnen``); ``weak_P4e6pc_2c`` -> ``P4e6pc``. Taken
-    from the tag so a row that never wrote its record still lands in its series.
+    ``dehnen_error``, ``geo`` = ``dehnen``); ``weak_P4e6pc_2c`` -> ``P4e6pc``. An mp
+    row keeps its launch arm: ``mp_P2.5e8_de_16c_mp_a`` -> ``P2.5e8_de_mp`` (its
+    repetition is ``rep``). Taken from the tag so a row that never wrote its record
+    still lands in its series.
     """
+    m = _MP_TAG.match(rec["tag"])
+    if m:
+        return f"{m['base']}_{m['arm']}"
     return re.sub(r"^(strong|weak)_", "", re.sub(r"_(\d+c|solo)$", "", rec["tag"]))
+
+
+def _mp_tier_of(tag: str) -> Optional[str]:
+    """Which artifact an mp row belongs to: ``weak`` (N per card) or ``strong``."""
+    m = _MP_TAG.match(tag)
+    if not m:
+        return None
+    return "weak" if re.search(r"pc_[a-z]+$", m["base"]) else "strong"
+
+
+def _foreign_apps(rank_rec: dict[str, Any], own_pids: set) -> Optional[list]:
+    """Compute processes on the rank's node that are not the step's (None: unknown)."""
+    seen = []
+    for key in ("smi_apps_before", "smi_apps_after"):
+        apps = rank_rec.get(key)
+        if apps is None:
+            return None
+        seen += [a for a in apps if int(a.get("pid", -1)) not in own_pids]
+    return seen
+
+
+def _mp_row(tag: str, mdir: pathlib.Path, summary: dict[str, dict]) -> dict[str, Any]:
+    """One mp-tier row (``TAG/result_p<rank>.json``) as a paper record."""
+    smi_path = mdir / f"{tag}.smi.txt"
+    smi = json.loads(smi_path.read_text()) if smi_path.exists() else None
+    m = _MP_TAG.match(tag)
+    gate_args = None if smi is None else smi.get("gate_args")
+    rec: dict[str, Any] = {
+        "tag": tag,
+        "tier": "mp",
+        "launch": m["arm"] if m else None,
+        "rep": m["rep"] if m else None,
+        "lane": "mesh_runner",
+        "rc": None if smi is None else smi.get("rc"),
+        "cards": None if smi is None else smi.get("cards"),
+        "contended_driver_node": None if smi is None else smi.get("contended"),
+        "row_wall_s": None if smi is None else smi.get("wall_s"),
+        "gate_args": gate_args,
+        "matrix_summary": summary.get(tag),
+    }
+    results: dict[int, dict] = {}
+    for path in sorted((mdir / tag).glob("result_p*.json")):
+        rank = path.name[len("result_p") : -len(".json")]
+        if rank.isdigit():
+            results[int(rank)] = json.loads(path.read_text())
+    if 0 not in results:
+        rec.update(
+            valid=False,
+            capacity_ok=None,
+            contended=None,
+            invalid_reasons=[
+                f"row did not complete (rc {rec['rc']}): no {tag}/result_p0.json"
+            ],
+            log_tail=_tail(mdir / f"{tag}.log"),
+        )
+        return rec
+    r0 = results[0]
+    ranks = int(r0["processes"])
+    missing = [p for p in range(ranks) if p not in results]
+    n = int(r0["num_particles"])
+    ndev = len(r0.get("devices") or []) or 1
+    hosts = sorted({str(r.get("host")) for r in results.values()})
+    platforms = sorted({_platform(r.get("devices") or []) for r in results.values()})
+    platform = platforms[0] if len(platforms) == 1 else "mixed"
+    steps = int(r0.get("steps") or 1)
+    runs = list(r0.get("runs") or [])
+    warm = runs[-1] if runs else {}
+    walls = [e["wall_s"] for e in warm.get("edges", []) if e.get("wall_s") is not None]
+    step_walls = walls[1:] if len(walls) > 1 else walls
+    peaks = {p: list(r.get("peak_bytes") or []) for p, r in results.items()}
+    all_peaks = [b for v in peaks.values() for b in v]
+    blind = []
+    for p, r in sorted(results.items()):
+        for i, run in enumerate(r.get("runs") or []):
+            for e in run.get("edges") or []:
+                if (e.get("diagnostics") or {}).get("energy_ok") is False:
+                    blind.append(f"rank {p} run {i} step {e.get('step')}")
+    own_by_host: dict[str, set] = {}
+    for r in results.values():
+        own_by_host.setdefault(str(r.get("host")), set()).add(int(r.get("pid", -1)))
+    foreign, unknown = {}, []
+    for p, r in sorted(results.items()):
+        f = _foreign_apps(r, own_by_host[str(r.get("host"))])
+        if f is None:
+            unknown.append(p)
+        elif f:
+            foreign[p] = f
+    last = (warm.get("edges") or [{}])[-1].get("diagnostics") or {}
+    rec.update(
+        mode="runner",
+        ranks=ranks,
+        ranks_reported=sorted(results),
+        nodes=len(hosts),
+        hosts=hosts,
+        ic=r0.get("ic"),
+        n=n,
+        ndev=ndev,
+        per_device_n=-(-n // ndev),
+        mac=r0.get("mac"),
+        migrate=None if gate_args is None else "--no-migrate" not in gate_args,
+        softening=r0.get("softening"),
+        G=r0.get("G"),
+        dt=r0.get("dt"),
+        platform=platform,
+        devices=r0.get("devices"),
+        xla_flags=r0.get("xla_flags"),
+        serial_ic=r0.get("serial_ic"),
+        ic_s={p: r.get("ic_s") for p, r in sorted(results.items())},
+        segments=r0.get("segments"),
+        steps=steps,
+        repeats=len(runs),
+        run_wall_s=[run.get("wall_s") for run in runs],
+        warm_edge_wall_s=walls,
+        step_s=(statistics.median(step_walls) / steps) if step_walls else None,
+        retries={
+            p: [int(x) for x in (r["runs"][-1].get("retries") or [])]
+            for p, r in sorted(results.items())
+            if r.get("runs")
+        },
+        energy_blind_edges=blind,
+        energy_drift_end=last.get("energy_drift"),
+        peak_bytes={p: v for p, v in sorted(peaks.items())},
+        peak_bytes_per_particle=(max(all_peaks) / (n / ndev) if all_peaks else None),
+        foreign_processes=foreign,
+        card_load_unknown_ranks=unknown,
+        force_s=None,
+    )
+    reasons: list[str] = []
+    if rec["rc"] not in (0, None):
+        reasons.append(f"rc {rec['rc']}")
+    if missing:
+        reasons.append(f"rank(s) {missing} of {ranks} wrote no result")
+    if len(runs) < 2:
+        reasons.append(f"no warm repeat ({len(runs)} run(s))")
+    cap_ok = not missing and not blind
+    rec["capacity_ok"] = cap_ok
+    if blind:
+        reasons.append(f"energy blind (potential overflowed its plan) at {blind[:3]}")
+    if rec["step_s"] is None:
+        reasons.append("no step time (no edge walls)")
+    if platform != "gpu":
+        reasons.append(f"platform {platform}: not a timing (emulated devices)")
+    else:
+        if rec["contended_driver_node"] is None:
+            reasons.append("card load unknown on the driver's node (no TAG.smi.txt)")
+        if unknown:
+            reasons.append(f"card load unknown on rank(s) {unknown} (no smi_apps)")
+    contended = bool(rec["contended_driver_node"]) or bool(foreign)
+    rec["contended"] = contended
+    if contended:
+        reasons.append("contended: a foreign compute process on a rank's node")
+    t = rec["step_s"]
+    rec["median_s"] = t
+    rec["median_s_is"] = "step"
+    rec["throughput_particles_per_s"] = (n / t) if t else None
+    rec["overflowed"] = [] if cap_ok else ["verdict"]
+    rec["invalid_reasons"] = reasons
+    rec["valid"] = not reasons
+    return rec
 
 
 def _seed(records: list[dict[str, Any]]) -> Any:
@@ -460,6 +671,7 @@ def _write(
         print(f"[{tier}] {len(invalid)} of {len(records)} row(s) NOT plottable:")
         for r in invalid:
             print(f"  {r['tag']}: {'; '.join(r['invalid_reasons'])}")
+    has_mp = any(r.get("tier") == "mp" for r in records)
     config = {
         # jsonio.REQUIRED_CONFIG_KEYS
         "n": sorted({r["n"] for r in records if r.get("n") is not None}),
@@ -471,7 +683,14 @@ def _write(
         # the gate does not record its working dtype: an explicit "not recorded"
         "precision": None,
         # the rest
-        "source": "bench/multigpu_scaling_matrix.py -> bench/multigpu_segment_gate.py",
+        "source": "bench/multigpu_scaling_matrix.py -> bench/multigpu_segment_gate.py"
+        + (
+            " (strong/weak rows), bench/multiprocess_gate.py run (mp rows)"
+            if has_mp
+            else ""
+        ),
+        "launches": sorted({r["launch"] for r in records if r.get("launch")}),
+        "nodes": sorted({r["nodes"] for r in records if r.get("nodes")}),
         "matrix_dir": str(mdir),
         "tier": tier,
         "series": sorted({r["series"] for r in records}),
@@ -491,6 +710,8 @@ def _write(
             "step_s_gate": "the gate's step_ms_steady (segments after the second)",
             "force_s": "min(force_only_ms): the start program alone",
             "median_s": "step_s on the mesh lane, force_s on a solo row (legacy key)",
+            "step_s (mp rows)": "median of the warm repeat's edge walls after the "
+            "first, / steps (the production runner, energy at every edge)",
         },
         "notes": [
             "seed: the matrix passes no --seed, so the gate's default 0 (its "
@@ -498,7 +719,17 @@ def _write(
             "precision: the gate does not record its working dtype (preset "
             "'galaxy'; positions are passed as float32)",
             "theta/order/leaf_size: literals of the gate's source, not its record",
-        ],
+        ]
+        + (
+            [
+                "mp rows: bench/multiprocess_gate.py builds FastMultipoleMethod("
+                "preset='galaxy') (its theta, order and leaf are the preset's, not "
+                "recorded) inside ProductionRunner(mesh=MeshRunConfig(...)); the "
+                "Plummer IC is its own seeded draw (seed 11), not the segment gate's"
+            ]
+            if has_mp
+            else []
+        ),
     }
     if tier == "weak":
         per = sorted({r["per_device_n"] for r in records if r.get("per_device_n")})
@@ -518,35 +749,47 @@ def _write(
 
 
 def main() -> int:
-    """Convert the matrix's strong / weak rows; 0 when at least one row was found."""
+    """Convert the matrix's strong / weak (and mp) rows; 0 when a row was found."""
     args = _parse_args()
     mdir = args.matrix_dir.resolve()
     if not mdir.is_dir():
         raise SystemExit(f"--matrix-dir {mdir} is not a directory")
     fail_mask, needs_fields = _library_layout()
     summary: dict[str, dict] = {}
-    rows_jsonl = mdir / "rows.jsonl"
-    if rows_jsonl.exists():
-        for line in rows_jsonl.read_text().splitlines():
-            if line.strip():
-                row = json.loads(line)
-                summary[row.get("tag", "")] = row
+    for name in ("rows.jsonl", "rows_mp.jsonl"):
+        rows_jsonl = mdir / name
+        if rows_jsonl.exists():
+            for line in rows_jsonl.read_text().splitlines():
+                if line.strip():
+                    row = json.loads(line)
+                    summary[row.get("tag", "")] = row
     tags = sorted(
         {p.name[: -len(".json")] for p in mdir.glob("*.json")}
         | {p.name[: -len(".smi.txt")] for p in mdir.glob("*.smi.txt")}
     )
+    mp_tags = sorted(
+        {t for t in tags if _MP_TAG.match(t)}
+        | {p.parent.name for p in mdir.glob("mp_*/result_p0.json")}
+    )
+    tiers = args.tiers.split(",")
     prov = _provenance(args)
     wrote = 0
     for tier, out in (("strong", args.strong_out), ("weak", args.weak_out)):
-        if tier not in args.tiers.split(","):
-            continue
-        records = [
-            _row(t, mdir, fail_mask, needs_fields, summary)
-            for t in tags
-            if t.startswith(f"{tier}_")
-        ]
+        records = []
+        if tier in tiers:
+            records += [
+                _row(t, mdir, fail_mask, needs_fields, summary)
+                for t in tags
+                if t.startswith(f"{tier}_")
+            ]
+        if "mp" in tiers:
+            records += [
+                _mp_row(t, mdir, summary) for t in mp_tags if _mp_tier_of(t) == tier
+            ]
         if not records:
-            print(f"[{tier}] no {tier}_* rows in {mdir}; nothing written")
+            print(
+                f"[{tier}] no {tier} rows ({','.join(tiers)}) in {mdir}; nothing written"
+            )
             continue
         _write(tier, out, records, prov, mdir)
         wrote += 1

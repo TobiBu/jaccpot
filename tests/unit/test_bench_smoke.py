@@ -367,9 +367,96 @@ def _gate_record(tag_ndev: int, *, bits: int = 0, gpu: bool = True) -> dict:
     }
 
 
+def _mp_rank_record(
+    rank: int,
+    ranks: int,
+    host: str,
+    node_ranks: tuple,
+    *,
+    gpu: bool = True,
+    foreign: bool = False,
+    blind: bool = False,
+    apps: bool = True,
+) -> dict:
+    """The fields of bench/multiprocess_gate.py's run record (result_p<rank>.json)
+    that from_matrix reads: two repeats of 3 segments x 4 steps, energy at every edge.
+    """
+    pid = 1000 + rank
+    # the node's compute processes: the step's ranks on this host
+    own = [{"pid": 1000 + r, "gpu_uuid": f"GPU-{r}", "mib": "900"} for r in node_ranks]
+    listed = own + (
+        [{"pid": 77, "gpu_uuid": "GPU-0", "mib": "5000"}] if foreign else []
+    )
+    diag = {"energy_ok": not blind, "energy_drift": 1e-6}
+    edges = [
+        {"step": 4 * i, "segment": i, "retries": 0, "wall_s": w, "diagnostics": diag}
+        for i, w in enumerate((None, 2.0, 0.8, 0.8))
+    ]
+    return {
+        "arm": "mp" if ranks > 1 else "sp",
+        "process": rank,
+        "processes": ranks,
+        "devices": [("cuda:%d" if gpu else "cpu:%d") % i for i in range(ranks)],
+        "host": host,
+        "pid": pid,
+        "num_particles": 64,
+        "ic": "plummer",
+        "mac": "dehnen_error",
+        "segments": 3,
+        "steps": 4,
+        "softening": 1e-3,
+        "G": 1.0,
+        "runs": [{"wall_s": 9.0, "edges": edges, "retries": [0, 0, 0]}] * 2,
+        "peak_bytes": [6400],
+        "smi_apps_before": listed if apps else None,
+        "smi_apps_after": own if apps else None,
+    }
+
+
 def test_from_matrix_validity_rules(tmp_path: pathlib.Path) -> None:
     m = tmp_path / "matrix"
     m.mkdir()
+    # the mp tier (bench/multiprocess_gate.py run via the matrix): TAG/result_p<rank>.json
+    mp_rows = {
+        # two nodes x 2 ranks, clean: valid, a multi-node point
+        "mp_P64_de_4c_mp_a": dict(ranks=4, hosts=("n1", "n1", "n2", "n2"), rc=0),
+        # rank 3 died: incomplete
+        "mp_P64_de_4c_mp_b": dict(ranks=4, hosts=("n1",) * 4, rc=1, drop=3),
+        # a foreign process on rank 1's node
+        "mp_P16pc_de_2c_mp_a": dict(ranks=2, hosts=("n1", "n1"), rc=0, foreign=1),
+        # a blind energy row on rank 0
+        "mp_P16pc_de_2c_sp_a": dict(ranks=1, hosts=("n1",), rc=0, blind=0),
+        # emulated devices (a CPU smoke)
+        "mp_P64_de_1c_sp_a": dict(ranks=1, hosts=("n1",), rc=0, gpu=False),
+        # no compute-process record on rank 1: card load unknown
+        "mp_P64_de_2c_mp_a": dict(ranks=2, hosts=("n1", "n1"), rc=0, noapps=1),
+    }
+    for tag, spec in mp_rows.items():
+        (m / tag).mkdir()
+        for r in range(spec["ranks"]):
+            if spec.get("drop") == r:
+                continue
+            rec = _mp_rank_record(
+                r,
+                spec["ranks"],
+                spec["hosts"][r],
+                tuple(q for q, h in enumerate(spec["hosts"]) if h == spec["hosts"][r]),
+                gpu=spec.get("gpu", True),
+                foreign=spec.get("foreign") == r,
+                blind=spec.get("blind") == r,
+                apps=spec.get("noapps") != r,
+            )
+            (m / tag / f"result_p{r}.json").write_text(json.dumps(rec))
+        (m / f"{tag}.smi.txt").write_text(
+            json.dumps(
+                {"tag": tag, "rc": spec["rc"], "contended": False, "gate_args": []}
+            )
+        )
+    # a row that never started a process: only the matrix's record
+    (m / "mp_P2.5e8_de_2c_mp_a.smi.txt").write_text(
+        json.dumps({"tag": "mp_P2.5e8_de_2c_mp_a", "rc": 1, "contended": False})
+    )
+    (m / "mp_P2.5e8_de_2c_mp_a.log").write_text("RESOURCE_EXHAUSTED\n")
     rows = {
         "strong_P8e6_geo_1c": (_gate_record(1), False, 0),
         "strong_P8e6_geo_2c": (_gate_record(2, bits=0x8), False, 0),  # overflowed
@@ -426,6 +513,34 @@ def test_from_matrix_validity_rules(tmp_path: pathlib.Path) -> None:
     assert not weak["weak_P4e6pc_2c"]["valid"] and weak["weak_P4e6pc_2c"]["capacity_ok"]
     cfg = json.loads((tmp_path / "s.json").read_text())["config"]
     assert cfg["device_label_asserted_by_operator"] is True
+
+    # mp tier: fixed N -> strong, N per card -> weak; keyed by launch and nodes
+    two = strong["mp_P64_de_4c_mp_a"]
+    assert two["valid"], two["invalid_reasons"]
+    assert (two["tier"], two["launch"], two["ranks"], two["nodes"]) == (
+        "mp",
+        "mp",
+        4,
+        2,
+    )
+    assert two["series"] == "P64_de_mp" and two["ndev"] == 4
+    assert two["step_s"] == pytest.approx(0.2)  # median(0.8, 0.8) / 4 steps
+    died = strong["mp_P64_de_4c_mp_b"]
+    assert not died["valid"] and died["capacity_ok"] is False
+    assert any("wrote no result" in r for r in died["invalid_reasons"])
+    foreign = weak["mp_P16pc_de_2c_mp_a"]
+    assert not foreign["valid"] and foreign["contended"] and foreign["capacity_ok"]
+    blind = weak["mp_P16pc_de_2c_sp_a"]
+    assert not blind["valid"] and blind["capacity_ok"] is False
+    assert blind["series"] == "P16pc_de_sp"
+    assert not strong["mp_P64_de_1c_sp_a"]["valid"]
+    assert strong["mp_P64_de_1c_sp_a"]["platform"] == "cpu"
+    unknown = strong["mp_P64_de_2c_mp_a"]
+    assert not unknown["valid"] and unknown["card_load_unknown_ranks"] == [1]
+    oom = strong["mp_P2.5e8_de_2c_mp_a"]
+    assert not oom["valid"] and "RESOURCE_EXHAUSTED" in oom["log_tail"]
+    assert "mp_P64_de_4c_mp_a" not in weak and "mp_P16pc_de_2c_mp_a" not in strong
+    assert cfg["launches"] == ["mp", "sp"] and 2 in cfg["nodes"]
 
 
 @pytest.mark.slow

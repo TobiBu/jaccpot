@@ -62,7 +62,15 @@ JOBS = (
     "m3_node1",
     "m3_node4",
     "a4",
+    "paper_card_fwd",
+    "paper_card_grad",
+    "paper_card_payoff",
+    "paper_mgpu_node1",
+    "paper_scaling_node1",
+    "paper_scaling_mn",
 )
+#: the Jaccpot I paper's jobs (jobs/paper_*.sh): their artifacts, gathered by collect.sh
+PAPER_JOBS = tuple(j for j in JOBS if j.startswith("paper_"))
 
 
 def _load(path: Path):
@@ -593,6 +601,55 @@ def section_text(o: Out, title: str, path: Path) -> None:
     o()
 
 
+def section_paper(o: Out, run: Path, provs: dict) -> None:
+    """The Jaccpot I paper jobs: each step's state and every artifact (validity counts)."""
+    if not any((run / job).is_dir() for job in PAPER_JOBS):
+        return
+    o("## 10. The Jaccpot I paper jobs")
+    o()
+    o(
+        "Steps (`jobs/_paper.sh` `paper_step`): done ones have `steps/<name>.done`; a failed one is a "
+        "FAILED line in the job's log and keeps its log in `<job>/logs/`. Artifacts: `paper_results/` "
+        "(collect.sh), the layout of `bench/results/`."
+    )
+    o()
+    rows = []
+    for job in PAPER_JOBS:
+        d = run / job
+        if not d.is_dir():
+            continue
+        done = sorted(p.stem for p in (d / "steps").glob("*.done"))
+        logs = sorted(p.stem for p in (d / "logs").glob("*.log"))
+        rows.append(
+            [job, len(done), ", ".join(x for x in logs if x not in done) or "-"]
+        )
+    o.table(["job", "steps done", "steps not done (failed or not reached)"], rows)
+    res = run / "paper_results"
+    arts = []
+    for path in sorted(res.rglob("*.json")) if res.is_dir() else []:
+        art = _load(path) or {}
+        data = art.get("data") if isinstance(art, dict) else None
+        recs = (data or {}).get("records") if isinstance(data, dict) else None
+        valid = (
+            f"{sum(1 for r in recs if r.get('valid'))} of {len(recs)} valid"
+            if isinstance(recs, list) and recs and isinstance(recs[0], dict)
+            else "-"
+        )
+        cfg = art.get("config") or {} if isinstance(art, dict) else {}
+        n = cfg.get("n")
+        arts.append(
+            [str(path.relative_to(res)), valid, str(n)[:60] if n is not None else "-"]
+        )
+        o.row(
+            "paper",
+            "artifact",
+            {"path": str(path.relative_to(res)), "valid": valid},
+            None,
+        )
+    if arts:
+        o.table(["artifact (paper_results/)", "records", "config n"], arts)
+
+
 def section_grad(o: Out, run: Path, prov) -> None:
     d = run / "grad" / "timing"
     section_text(
@@ -981,6 +1038,7 @@ def main() -> int:
     section_auto(o, run, provs.get("auto"))
     section_folded(o, run, provs)
     section_added(o, run, provs)
+    section_paper(o, run, provs)
     (run / "SUMMARY.md").write_text("\n".join(o.lines) + "\n")
     with open(run / "rows.jsonl", "w") as fh:
         for r in o.rows:
