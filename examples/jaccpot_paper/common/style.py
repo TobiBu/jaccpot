@@ -47,6 +47,9 @@ __all__ = [
     "entity_color",
     "figure",
     "finish",
+    "n_label",
+    "tidy_log",
+    "no_data",
     "save",
     "sequential_colors",
 ]
@@ -242,6 +245,7 @@ def finish(ax, *, legend: bool = True, legend_kwargs: Optional[dict] = None) -> 
     handles, labels = ax.get_legend_handles_labels()
     if legend and len(labels) >= 2:
         ax.legend(**(legend_kwargs or {}))
+    tidy_log(ax)
     ax.grid(True, which="major")
     # A log axis with a decade or more of range gets minor gridlines, but at
     # half strength so they never compete with the data.
@@ -249,6 +253,51 @@ def finish(ax, *, legend: bool = True, legend_kwargs: Optional[dict] = None) -> 
         if scale == "log":
             ax.grid(True, which="minor", linewidth=0.3, alpha=0.6)
             break
+
+
+def tidy_log(ax) -> None:
+    """Readable tick labels on a log axis that spans little range.
+
+    Matplotlib labels the MINOR ticks of a log axis spanning under a decade or
+    so, in scientific notation, and they collide (``1.2x10^0 1.4x10^0 ...``).
+    The measured range is not known in advance -- the paper sizes are a range up
+    to the largest affordable N -- so the labelling is chosen from the axis's
+    own limits: unchanged over 1.5 decades or more, ``1-2-5`` majors in plain
+    numbers below that, and a few evenly spaced plain labels below half a decade.
+    """
+
+    import math
+
+    from matplotlib import ticker
+
+    def plain(v, _pos=None):
+        if v == 0:
+            return "0"
+        if 1e-3 <= abs(v) < 1e5:
+            return f"{v:.4g}"
+        k = int(math.floor(math.log10(abs(v))))
+        m = v / 10**k
+        return f"$10^{{{k}}}$" if abs(m - 1) < 1e-9 else f"${m:.3g}\\times10^{{{k}}}$"
+
+    for name, axis in (("x", ax.xaxis), ("y", ax.yaxis)):
+        if getattr(ax, f"get_{name}scale")() != "log":
+            continue
+        if isinstance(axis.get_major_locator(), ticker.FixedLocator):
+            continue  # the figure chose its ticks (e.g. the measured device counts)
+        if getattr(axis.get_transform(), "base", 10) != 10:
+            continue  # a base-2 axis (devices, cadences) keeps its own ticks
+        lo, hi = sorted(getattr(ax, f"get_{name}lim")())
+        if lo <= 0 or hi <= 0:
+            continue
+        decades = math.log10(hi / lo)
+        if decades >= 1.5:
+            continue
+        if decades >= 0.5:
+            axis.set_major_locator(ticker.LogLocator(base=10, subs=(1.0, 2.0, 5.0)))
+        else:
+            axis.set_major_locator(ticker.MaxNLocator(nbins=4))
+        axis.set_major_formatter(ticker.FuncFormatter(plain))
+        axis.set_minor_formatter(ticker.NullFormatter())
 
 
 def annotate_config(ax, text: str, *, loc: str = "lower left") -> None:
@@ -275,6 +324,56 @@ def annotate_config(ax, text: str, *, loc: str = "lower left") -> None:
         fontsize=6.5,
         color=INK_MUTED,
     )
+
+
+def n_label(n: float) -> str:
+    """A tick label for a particle or parameter count, whatever the ladder.
+
+    Powers of two print as ``2^k``, powers of ten as ``10^k``, anything else as
+    a mantissa times a power of ten -- so a figure labels the sizes that were
+    actually measured instead of assuming a power-of-two ladder.
+    """
+
+    import math
+
+    n = int(round(float(n)))
+    if n <= 0:
+        return str(n)
+    if n & (n - 1) == 0 and n >= 16:
+        return f"$2^{{{n.bit_length() - 1}}}$"
+    k = int(math.floor(math.log10(n)))
+    if n < 10_000:
+        return f"{n:,}"
+    if n == 10**k:
+        return f"$10^{{{k}}}$"
+    return f"${n / 10**k:.3g}\\times10^{{{k}}}$"
+
+
+NO_DATA = "no valid GPU measurements yet"
+
+
+def no_data(ax, text: str = NO_DATA, detail: str = "") -> None:
+    """Mark a panel that has nothing plottable, instead of failing the notebook.
+
+    A figure whose artifact holds only invalid rows (a CPU smoke, a contended
+    card, every point overflowed) still renders, with the reason stated where the
+    data would be, so the pipeline runs end to end and an empty panel can never
+    be mistaken for a measured one.
+    """
+
+    ax.text(
+        0.5,
+        0.5,
+        text + (f"\n{detail}" if detail else ""),
+        transform=ax.transAxes,
+        ha="center",
+        va="center",
+        fontsize=6.5,
+        color=INK_MUTED,
+        wrap=True,
+    )
+    ax.set_xticks([])
+    ax.set_yticks([])
 
 
 def footer(fig, text: str, *, y: float = -0.06, fontsize: float = 6.5) -> None:

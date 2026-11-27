@@ -13,13 +13,17 @@ makes "traceable" a property of the pipeline rather than of whoever ran it.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 from typing import Any, Iterable, Mapping, Optional
 
 __all__ = [
     "REQUIRED_CONFIG_KEYS",
+    "RESULTS_ENV",
     "RESULTS_ROOT",
+    "plottable",
     "read_result",
+    "read_results",
     "repo_root",
     "results_path",
     "write_result",
@@ -27,7 +31,19 @@ __all__ = [
 
 # `parents[4]` walks examples/jaccpot_paper/common/jsonio.py -> repo root.
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
-RESULTS_ROOT = _REPO_ROOT / "bench" / "results"
+
+#: Environment variable that relocates :data:`RESULTS_ROOT`, read once at import.
+#: Unset (the normal case) it is ``bench/results``. Set, it lets the whole
+#: pipeline -- benches writing relative paths, notebooks reading them, the
+#: figures directory, ``run_notebooks.py`` and ``export_to_paper_repo.py`` -- run
+#: against a scratch tree (e.g. CPU-smoke artifacts) without touching the
+#: tracked results.
+RESULTS_ENV = "JACCPOT_PAPER_RESULTS_ROOT"
+RESULTS_ROOT = (
+    pathlib.Path(os.environ[RESULTS_ENV]).expanduser().resolve()
+    if os.environ.get(RESULTS_ENV)
+    else _REPO_ROOT / "bench" / "results"
+)
 
 # The axes that make a number reproducible. A bench script that cannot fill one
 # of these in does not yet know what it measured.
@@ -169,6 +185,46 @@ def read_result(
     if missing:
         raise ValueError(f"{src} config is missing required key(s) {missing}")
     return payload
+
+
+def read_results(pattern: str) -> list[tuple[str, dict[str, Any]]]:
+    """Load every artifact matching a glob under :data:`RESULTS_ROOT`.
+
+    For figures whose data is written one file per point (one ``N`` per process,
+    so each device peak is its own) and merged at plot time, e.g.
+    ``read_results("differentiability/autodiff_overhead_n*.json")``.
+
+    Returns
+    -------
+    list[tuple[str, dict]]
+        ``(path relative to RESULTS_ROOT, payload)``, sorted by path. Empty when
+        nothing matches -- the caller decides whether that is an error.
+    """
+
+    out = []
+    for src in sorted(RESULTS_ROOT.glob(pattern)):
+        if src.suffix != ".json" or not src.is_file():
+            continue
+        out.append((str(src.relative_to(RESULTS_ROOT)), read_result(src)))
+    return out
+
+
+def plottable(record: Mapping[str, Any]) -> bool:
+    """True when a record is a measurement a figure may draw.
+
+    The benches mark a point that must not be plotted in several ways: a failed
+    capacity or gradient verdict, a contended card, a CPU smoke whose timings are
+    interpreted kernels, a crashed point. Any of ``valid: false``,
+    ``invalid: true``, an ``error``, ``failed: true`` or ``skipped: true``
+    excludes it. A record that carries none of these keys (older schemas) is
+    plottable.
+    """
+
+    if record.get("valid") is False or record.get("invalid"):
+        return False
+    if record.get("failed") or record.get("skipped"):
+        return False
+    return "error" not in record
 
 
 def config_caption(config: Mapping[str, Any], keys: Iterable[str] = ()) -> str:

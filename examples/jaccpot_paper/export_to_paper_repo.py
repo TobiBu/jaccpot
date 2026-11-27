@@ -10,14 +10,22 @@ happen.
 
 Figures whose PDF or artifact is missing are listed as absent rather than skipped
 silently, so a partial export is visible in the table instead of looking complete.
+
+A figure merged from several artifacts (one file per N, a mesh point beside the
+single-card rows, several invocations) names a glob; its row lists every commit
+and device the matched artifacts record, and is dirty if any of them is. The
+results tree is ``jsonio.RESULTS_ROOT`` (``bench/results``, or
+``$JACCPOT_PAPER_RESULTS_ROOT``).
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime
+import glob
 import json
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -26,7 +34,9 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-# (pdf stem, figure label, notebook, artifact)
+from examples.jaccpot_paper.common import jsonio  # noqa: E402
+
+# (pdf stem, figure label, notebook, artifact -- a path or a glob under results/)
 FIGURES = [
     (
         "fig01_force_error_vs_order",
@@ -53,6 +63,12 @@ FIGURES = [
         "scaling/wallclock_vs_n.json",
     ),
     (
+        "fig04b_capacity",
+        "04b",
+        "fig_04b_capacity.ipynb",
+        "scaling/capacity*.json",
+    ),
+    (
         "fig05_interaction_counts",
         "05",
         "fig_05_interaction_counts.ipynb",
@@ -74,13 +90,19 @@ FIGURES = [
         "fig08_strong_scaling",
         "08",
         "fig_08_strong_scaling.ipynb",
-        "multigpu/strong_scaling.json",
+        "multigpu/strong_scaling*.json",
     ),
     (
         "fig09_weak_scaling",
         "09",
         "fig_09_weak_scaling.ipynb",
-        "multigpu/weak_scaling.json",
+        "multigpu/weak_scaling*.json",
+    ),
+    (
+        "fig10_comm_overhead",
+        "10",
+        "fig_10_comm_overhead.ipynb",
+        "multigpu/comm_overhead.json",
     ),
     (
         "fig11_load_balance",
@@ -92,7 +114,7 @@ FIGURES = [
         "fig12_autodiff_overhead",
         "12",
         "fig_12_autodiff_overhead.ipynb",
-        "differentiability/autodiff_overhead.json",
+        "differentiability/autodiff_overhead*.json",
     ),
     (
         "fig13_grad_correctness",
@@ -209,7 +231,8 @@ def _existing_dates(readme: pathlib.Path) -> dict[str, tuple[str, str]]:
         if not line.startswith("| "):
             continue
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        if len(cells) < 9 or not cells[0].isdigit():
+        # labels are "01".."20", plus lettered companions such as "04b"
+        if len(cells) < 9 or not re.fullmatch(r"\d+[a-z]?", cells[0]):
             continue
         out[cells[0]] = (cells[4].strip("`"), cells[8])
     return out
@@ -299,6 +322,36 @@ def _measurement_date(
     )
 
 
+def _artifacts(artifact: str) -> list[pathlib.Path]:
+    """The artifact files a figure reads: one path, or every match of a glob."""
+    root = jsonio.RESULTS_ROOT
+    if glob.has_magic(artifact):
+        return sorted(p for p in root.glob(artifact) if p.is_file())
+    path = root / artifact
+    return [path] if path.exists() else []
+
+
+def _dirty(meta: dict) -> bool:
+    # Prefer git_dirty_sources, which is what this column has always MEANT: the
+    # header says a dirty run "is not fully described by its commit", and a
+    # rewritten results JSON does not affect that. Several benches rewrite their
+    # tracked artifact after every point, so two sweeps running side by side
+    # each see the other's output and both set git_dirty -- which would flag
+    # every section-7 figure as unfit from a clean checkout. Artifacts written
+    # before that field existed fall back to the old flag.
+    if "git_dirty_sources" in meta:
+        return bool(meta.get("git_dirty_sources"))
+    return bool(meta.get("git_dirty"))
+
+
+def _unique(values) -> str:
+    out: list[str] = []
+    for v in values:
+        if v and v not in out:
+            out.append(v)
+    return ", ".join(out) or "?"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
@@ -314,53 +367,55 @@ def main() -> int:
         print(f"error: {figures_dir} does not exist", file=sys.stderr)
         return 1
 
-    pdf_src = REPO_ROOT / "bench" / "results" / "figures"
+    results = jsonio.RESULTS_ROOT
+    try:
+        shown = results.relative_to(REPO_ROOT)
+    except ValueError:
+        shown = results
+    pdf_src = results / "figures"
     previous_dates = _existing_dates(figures_dir / "README.md")
     rows: list[str] = []
     copied = missing = 0
 
     for stem, label, notebook, artifact in FIGURES:
         pdf = pdf_src / f"{stem}.pdf"
-        art_path = REPO_ROOT / "bench" / "results" / artifact
+        arts = _artifacts(artifact)
 
-        if not pdf.exists() or not art_path.exists():
+        if not pdf.exists() or not arts:
             what = []
             if not pdf.exists():
                 what.append("PDF")
-            if not art_path.exists():
+            if not arts:
                 what.append("artifact")
             rows.append(
                 f"| {label} | `{stem}.pdf` | `examples/jaccpot_paper/{notebook}` "
-                f"| `bench/results/{artifact}` | _not yet generated ({' and '.join(what)} "
+                f"| `{shown}/{artifact}` | _not yet generated ({' and '.join(what)} "
                 f"missing)_ | | | | |"
             )
             missing += 1
             continue
 
-        payload = json.loads(art_path.read_text())
-        meta, config = payload.get("meta", {}), payload.get("config", {})
+        payloads = [(p, json.loads(p.read_text())) for p in arts]
         shutil.copy2(pdf, figures_dir / pdf.name)
         copied += 1
 
-        sha = str(meta.get("git_sha", ""))[:12] or "?"
-        # Prefer git_dirty_sources, which is what this column has always MEANT:
-        # the header says a dirty run "is not fully described by its commit",
-        # and a rewritten results JSON does not affect that. Several benches now
-        # rewrite their tracked artifact after every point, so two sweeps
-        # running side by side each see the other's output and both set
-        # git_dirty -- which would flag every section-7 figure as unfit from a
-        # clean checkout. Artifacts written before that field existed fall back
-        # to the old flag.
-        if "git_dirty_sources" in meta:
-            dirty = "**yes**" if meta.get("git_dirty_sources") else "no"
-        else:
-            dirty = "**yes**" if meta.get("git_dirty") else "no"
-        device = str(config.get("device", "?"))
-        date = _measurement_date(meta, art_path, previous_dates.get(label), sha)
+        metas = [pl.get("meta", {}) for _, pl in payloads]
+        configs = [pl.get("config", {}) for _, pl in payloads]
+        sha = _unique(str(m.get("git_sha", ""))[:12] for m in metas)
+        dirty = "**yes**" if any(_dirty(m) for m in metas) else "no"
+        device = _unique(str(c.get("device", "")) for c in configs)
+        # the latest measurement among the merged artifacts dates the figure
+        date = max(
+            _measurement_date(
+                m, p, previous_dates.get(label), str(m.get("git_sha", ""))[:12]
+            )
+            for (p, _), m in zip(payloads, metas)
+        )
+        source = artifact if len(arts) == 1 else f"{artifact} ({len(arts)} files)"
         rows.append(
             f"| {label} | `{stem}.pdf` | `examples/jaccpot_paper/{notebook}` "
-            f"| `bench/results/{artifact}` | `{sha}` | {dirty} | {device} "
-            f"| {_config_summary(config)} | {date} |"
+            f"| `{shown}/{source}` | `{sha}` | {dirty} | {device} "
+            f"| {_config_summary(configs[-1])} | {date} |"
         )
 
     readme = figures_dir / "README.md"
