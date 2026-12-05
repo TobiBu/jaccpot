@@ -33,6 +33,7 @@ $EDITOR bench/slurm/h0/site.env                 # H0_ACCOUNT, H0_ROOT (and H0_MO
 bash bench/slurm/h0/setup_env.sh                # once: venv, pinned siblings, harness, data check (~5 min)
 bash bench/slurm/h0/submit_all.sh --list        # the job table
 bash bench/slurm/h0/submit_all.sh --dry-run     # look at the sbatch commands and the worst-case node-hours
+                                                # (with --all / --only a4, a4 prints its own worst-case line)
 bash bench/slurm/h0/submit_all.sh               # the default set: preflight first, the rest afterok on it
 bash bench/slurm/h0/collect.sh                  # after the jobs: one tarball + SUMMARY.md
 ```

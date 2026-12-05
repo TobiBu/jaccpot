@@ -101,6 +101,8 @@ if [ "$ICS" = 1 ]; then
   fi
 fi
 arrays=()
+min_card=0   # worst case: every array task hits its --time (1-card tier: GPU-minutes, node tier: node-minutes)
+min_node=0
 for tier in horeka-1card horeka-node; do
   case $TIER in 1card) [ "$tier" = horeka-1card ] || continue ;; node) [ "$tier" = horeka-node ] || continue ;; both) ;; *) echo "--tier 1card|node|both" >&2; exit 2 ;; esac
   sb=$DIR/card1.sbatch; col=1; mem=(--mem=125G)
@@ -113,10 +115,14 @@ for tier in horeka-1card horeka-node; do
          --job-name="a4-$ladder" --output="$RUN/logs/%x-%A_%a.out" \
          --export="$EXPORT",A4_LADDER="$ladder" "$sb")
     arrays+=("$id")
+    IFS=: read -r hh mm _ <<< "$wall"
+    if [ "$tier" = horeka-node ]; then min_node=$((min_node + n * (10#$hh * 60 + 10#$mm)))
+    else min_card=$((min_card + n * (10#$hh * 60 + 10#$mm))); fi
   done
 done
 deps=$(IFS=:; echo "${arrays[*]}")
 submit summary -p "$A4_CPU_PARTITION" --export="$EXPORT" --dependency=afterany:"$deps" --output="$RUN/logs/%x-%j.out" \
   "$DIR/summarize.sbatch" > /dev/null
+echo "# a4 worst case (every array task hits its --time): node tier $((min_node / 60)) node-hours, 1-card tier $((min_card / 60)) GPU-hours (= $((min_card / 240)) node-hours, charged per GPU)"
 echo "# run: $RUN  (results/<tier>/<ladder>/<rung>/result.json; SUMMARY-<tier>.md when all ended)"
 echo "# send back: tar czf a4.tgz --exclude='*.npz' -C $RUN ."

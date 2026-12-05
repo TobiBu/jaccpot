@@ -172,6 +172,7 @@ prev=
 pre=
 n=0
 nodehours=0
+a4_done=
 for spec in "${JOBS[@]}"; do
   IFS='|' read -r name nodes tasks limit def what <<< "$spec"
   if ! selected "$name" "$def"; then
@@ -200,6 +201,7 @@ for spec in "${JOBS[@]}"; do
     a4+=(${A4_ARGS:-})
     echo "# a4: ${a4[*]}"
     "${a4[@]}"
+    a4_done=1
     continue
   fi
   part=$H0_PARTITION
@@ -225,5 +227,5 @@ for spec in "${JOBS[@]}"; do
   [ "$name" = preflight ] && pre=$id
   prev=$id
 done
-echo "# node-hours if every sbatch job above hit its --time: $((nodehours / 60)) (README.md: the expected budget)"
+echo "# node-hours if every h0 sbatch job above hit its --time: $((nodehours / 60))${a4_done:+ (a4 NOT included: its own worst-case line above)} (README.md: the expected budget)"
 [ "$DRY" = 1 ] || echo "# watch: squeue -u \$USER; when all are done: bash bench/slurm/h0/collect.sh $H0_RUN"
