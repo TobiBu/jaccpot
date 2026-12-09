@@ -226,6 +226,12 @@ _STRICT_GRAD_FORWARD_BATCH: tuple[str, ...] = tuple(
     f"{_STRICT_GRAD_FORWARD}::test_jacfwd_in_chunks_is_the_single_pass[{num}]"
     for num in (8, 11)
 )
+# Time-dependent external fields (#538): the clock through strict_run_v2, the
+# rollout, the runner and its gradient plan, the dPhi/dt work ledger, gradients
+# through a timed field. Its gradient plan's forward is a G1-style compile of the
+# chain in interpret mode (~4.5 min alone locally), so it runs in one worker,
+# cold, beside nothing: `integration-strict` is near its cap.
+_STRICT_TIME = "tests/integration/strict/test_external_time.py"
 _STRICT_GRAD_RUNNER_OPT: tuple[str, ...] = (
     _STRICT_GRAD_RUNNER_START_FORCE,
     _STRICT_GRAD_RUNNER_ARRAYS,
@@ -268,6 +274,7 @@ SHARDS: dict[str, list[str]] = {
                 _STRICT_GRAD_RUNNER,
                 *_STRICT_GRAD_RUNNER_OPT,
                 _STRICT_GRAD_FORWARD,
+                _STRICT_TIME,
             )
         ),
     ],
@@ -296,6 +303,7 @@ SHARDS: dict[str, list[str]] = {
     ],
     "integration-strict-grad-forward-adjoint": list(_STRICT_GRAD_FORWARD_ADJOINT),
     "integration-strict-grad-forward-batch": list(_STRICT_GRAD_FORWARD_BATCH),
+    "integration-strict-time": [_STRICT_TIME],
     "mutual-static-device": [_MUTUAL_STATIC_DEVICE],
     "unit": [
         "tests/unit",
