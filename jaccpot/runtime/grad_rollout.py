@@ -132,6 +132,7 @@ from beartype.typing import Callable
 from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero
 from jaxtyping import Array
 
+from .external_time import call_field, field_time, resolve_external_time
 from .fmm_state import check_drift_order, drift_positions, kick_velocities
 from .fused_topology import (
     GRAD_FAIL_MASK,
@@ -197,6 +198,7 @@ def _field_reads_velocities(
     external_fn: Callable[..., Array],
     external_args: Any,
     positions: Array,
+    timed: bool = False,
 ) -> bool:
     """Whether the field may read the velocity rows it is handed.
 
@@ -224,6 +226,9 @@ def _field_reads_velocities(
         Its parameters, or ``None``.
     positions : Array
         ``[N, 3]`` positions: the rows' shape and dtype.
+    timed : bool
+        The time-dependent form, ``external_fn(rows, external_args, t)``
+        (:mod:`jaccpot.runtime.external_time`), traced with an abstract ``t``.
 
     Returns
     -------
@@ -233,12 +238,11 @@ def _field_reads_velocities(
     n = positions.shape[0]
     rows = jax.ShapeDtypeStruct((n, 2, 3), positions.dtype)
 
-    def field_of(rows_in: Array) -> Array:
-        if external_args is None:
-            return external_fn(rows_in)
-        return external_fn(rows_in, external_args)
+    def field_of(rows_in: Array, t_in: Array) -> Array:
+        return call_field(external_fn, rows_in, external_args, t_in, timed)
 
-    jaxpr = jax.make_jaxpr(field_of)(rows).jaxpr
+    t_abstract = jax.ShapeDtypeStruct((), positions.dtype)
+    jaxpr = jax.make_jaxpr(field_of)(rows, t_abstract).jaxpr
     rows_var = jaxpr.invars[0]
     if any(v is rows_var for v in jaxpr.outvars):
         return True
@@ -258,6 +262,8 @@ def _external_acceleration(
     external_args: Any,
     positions: Array,
     velocities: Array,
+    t: Optional[Array] = None,
+    timed: bool = False,
 ) -> Optional[Array]:
     """The external field at ``positions``, as ``strict_run_v2`` calls it.
 
@@ -276,6 +282,11 @@ def _external_acceleration(
         state ``strict_run_v2`` hands it, drifted positions beside unkicked
         velocities), or zeros for a field that does not read them
         (:func:`_field_reads_velocities`).
+    t : Optional[Array]
+        The evaluation's time (``timed`` only).
+    timed : bool
+        Call the field as ``external_fn(state, external_args, t)``
+        (:mod:`jaccpot.runtime.external_time`).
 
     Returns
     -------
@@ -285,11 +296,7 @@ def _external_acceleration(
     if external_fn is None:
         return None
     state_rows = jnp.stack([positions, velocities], axis=1)
-    field = (
-        external_fn(state_rows)
-        if external_args is None
-        else external_fn(state_rows, external_args)
-    )
+    field = call_field(external_fn, state_rows, external_args, t, timed)
     return jnp.asarray(field, dtype=positions.dtype)
 
 
@@ -772,6 +779,7 @@ def differentiable_rollout(
     start_aux: Optional[Callable[[Any, Any], Any]] = None,
     ad_mode: Optional[str] = None,
     drift_order: str = "summed",
+    external_time: Any = None,
 ) -> RolloutResult:
     """``num_steps`` velocity-Verlet steps over ``step_fn``, differentiably.
 
@@ -781,6 +789,8 @@ def differentiable_rollout(
         a_new, aux = step_fn(x, masses, params, aux)
         a_new = a_new + external_fn(stack([x, v]), external_args)   # if a field
         v = v + 0.5 * (a + a_new) * dt
+
+    (with ``external_time``, ``external_fn(stack([x, v]), external_args, t)``).
 
     so over :meth:`FusedForceProvider.step <jaccpot.FusedForceProvider.step>`,
     under ``jax.jit`` with the masses an argument, the trajectory is
@@ -870,6 +880,17 @@ def differentiable_rollout(
         The drift's evaluation order (:data:`~jaccpot.runtime.fmm_state.DRIFT_ORDERS`,
         static): ``"summed"`` (the default since A3) or ``"legacy"`` (the
         expression before A3): the production carry's under the same setting.
+    external_time : Any
+        A time-dependent field (:mod:`jaccpot.runtime.external_time`): ``t0``,
+        the time of the start state, or ``(t_anchor, k0)``. Given, the field is
+        called as ``external_fn(state, external_args, t)`` (``external_args`` may
+        be ``None``), the start force at ``t_anchor + k0 dt`` and step ``j``'s at
+        ``t_anchor + (k0 + j) dt`` -- ``strict_run_v2(external_time=...)``'s
+        times, bit for bit. A step index rides in the scan beside the aux (an
+        ``int32``, never differentiated; the returned ``aux`` is ``step_fn``'s
+        own); an array ``t_anchor`` is differentiable, and so, through the time,
+        is an array ``dt``. ``None`` (the default): the field takes no time and
+        the program is the one without the argument.
 
     Returns
     -------
@@ -886,7 +907,8 @@ def differentiable_rollout(
         ``checkpoint="nested"`` or ``"offload"``, ``external_args`` without
         ``external_fn``, ``start_aux`` with an ``acceleration``, the arrays'
         shapes or the state's dtypes disagree, or ``ad_mode="forward"`` comes
-        with ``checkpoint="nested"`` / ``"offload"``.
+        with ``checkpoint="nested"`` / ``"offload"``; or if ``external_time``
+        comes without ``external_fn`` or is not ``t0`` / ``(t_anchor, k0)``.
     """
     from .grad_options import ad_mode_override, resolve_ad_mode
 
@@ -915,6 +937,7 @@ def differentiable_rollout(
                 inner_steps=inner_steps,
                 start_aux=start_aux,
                 drift_order=drift_order,
+                external_time=external_time,
             )
     return _rollout(
         step_fn,
@@ -932,6 +955,7 @@ def differentiable_rollout(
         inner_steps=inner_steps,
         start_aux=start_aux,
         drift_order=drift_order,
+        external_time=external_time,
     )
 
 
@@ -952,6 +976,7 @@ def _rollout(
     inner_steps: Optional[int],
     start_aux: Optional[Callable[[Any, Any], Any]],
     drift_order: str = "summed",
+    external_time: Any = None,
 ) -> RolloutResult:
     """:func:`differentiable_rollout` in the mode installed (its arguments).
 
@@ -987,6 +1012,8 @@ def _rollout(
         As :func:`differentiable_rollout`.
     drift_order : str
         As :func:`differentiable_rollout`.
+    external_time : Any
+        As :func:`differentiable_rollout`.
 
     Returns
     -------
@@ -1018,6 +1045,10 @@ def _rollout(
             raise ValueError(f"inner_steps must be >= 1, got {inner_steps}")
     if external_args is not None and external_fn is None:
         raise ValueError("external_args needs an external_fn(state, external_args)")
+    clock = resolve_external_time(external_time)
+    if clock is not None and external_fn is None:
+        raise ValueError("external_time needs an external_fn(state, external_args, t)")
+    timed = clock is not None
     if start_aux is not None and acceleration is not None:
         raise ValueError(
             "start_aux needs acceleration=None (it maps the start force's aux)"
@@ -1047,7 +1078,7 @@ def _rollout(
     # a field that ignores the velocity rows is handed zeros there: the same
     # output, and the checkpointed step's recompute then needs no velocities
     field_velocities = external_fn is not None and _field_reads_velocities(
-        external_fn, external_args, positions
+        external_fn, external_args, positions, timed
     )
 
     # What the steps are differentiated in, besides the carry: the masses, an
@@ -1055,16 +1086,29 @@ def _rollout(
     # numbers stay literals of the program (dt cast to the state's dtype as
     # strict_run_v2 casts it); the provider tells a static parameter from a
     # traced one.
-    consts = _StepConsts.split(masses, dt, dtype, params, external_args)
+    # A time-dependent field's anchor joins the field's parameters (a Python
+    # number a literal, an array differentiated, like the parameters), and its
+    # step index rides beside the aux: ``(aux, k)``, k the int32 index of the
+    # NEXT force evaluation from the anchor (the start force's k0, or k0 + 1
+    # when the start acceleration is given)
+    field_consts = (external_args, clock[0]) if timed else external_args
+    consts = _StepConsts.split(masses, dt, dtype, params, field_consts)
 
     def force(x: Array, v: Array, aux_in: Any, c: tuple) -> tuple[Array, Any]:
         # the step's total acceleration at x, in the state's dtype, as the
         # particle carry builds it: the force, plus the field at (x, v)
-        masses_c, _, params_c, field_args_c = consts.join(c)
+        masses_c, dt_c, params_c, field_args_c = consts.join(c)
+        t = None
+        if timed:
+            aux_in, index = aux_in
+            field_args_c, anchor_c = field_args_c
+            t = field_time(anchor_c, index, dt_c, dtype)
         acc, aux_out = step_fn(x, masses_c, params_c, aux_in)
         acc = jnp.asarray(acc, dtype=dtype)
         rows_v = v if field_velocities else jnp.zeros_like(v)
-        field = _external_acceleration(external_fn, field_args_c, x, rows_v)
+        field = _external_acceleration(external_fn, field_args_c, x, rows_v, t, timed)
+        if timed:
+            aux_out = (aux_out, index + jnp.int32(1))
         return (acc if field is None else acc + field), aux_out
 
     def force_and_kick(x: Array, v: Array, a: Array, aux_in: Any, c: tuple) -> tuple:
@@ -1088,8 +1132,14 @@ def _rollout(
         def start_force(x: Array, v: Array, aux_in: Any, c: tuple) -> tuple:
             # the start force, its aux mapped for the first step
             acc, aux_out = force(x, v, aux_in, c)
+            if timed:
+                (inner_in, _), (inner_out, index) = aux_in, aux_out
+                return acc, (start_aux(inner_in, inner_out), index)
             return acc, start_aux(aux_in, aux_out)
 
+    if timed:
+        k0 = clock[1] + (0 if acceleration is None else 1)
+        aux = (aux, jnp.asarray(k0, dtype=jnp.int32))
     c0 = consts.dynamic
     if acceleration is not None:
         acceleration = jnp.asarray(acceleration, dtype=dtype)
@@ -1134,6 +1184,9 @@ def _rollout(
             keep_va,
             offload=checkpoint == "offload",
         )
+    if timed:
+        # the step index is the rollout's own: the aux returned is step_fn's
+        carry = (*carry[:3], carry[3][0])
     return RolloutResult(*carry)
 
 

@@ -341,6 +341,25 @@ contract and parameters. The energy program's trace leaves the engine's trace-ti
 as it was (`_trace_state_kept`), so the trajectory with it is the one without (R4,
 bitwise).
 
+**Time-dependent fields (#538).** `ProductionRunner(..., external_time_dependent=True)`
+calls the field as `external_acceleration_fn(state, external_params, t)` (and the
+potential as `external_potential_fn(state, external_params, t)`). Each segment passes
+`strict_run_v2(external_time=(t_anchor, k0))`, the run's time anchor and the segment's
+first step from it, and the scan evaluates step `k`'s field at
+`t_anchor + (k0 + k) dt` from an integer step index: any segmentation and a `RunResult`
+continuation see the same times, bit for bit, and so does the rollout
+(`differentiable_rollout(external_time=...)`). The gradient plan's forward matches the
+runner to round-off, not bitwise: the runner evaluates a segment's start field and time
+eagerly, the plan inside its jitted program, and XLA contracts multiply-adds into FMAs
+there (#540). A time-dependent potential does work, `dE/dt = sum m
+dPhi/dt`; with the energy diagnostic and the potential the scan accumulates it
+(`W_t`, trapezoid rule at the force times, `StrictParticleCarry.external_work`), the
+rows report `external_work`, and `energy_drift` is `(E - W_t - E0) / |E0|`. For a
+rigidly rotating field `W_t = Omega (L_z - L_z0)` and `E - W_t` is the Jacobi energy
+(`tests/integration/strict/test_external_time.py`). One card, without the escaper
+path, for now; without the flag every program is the one it was. The clock is
+:mod:`jaccpot.runtime.external_time`.
+
 **It is never silently blind (#488, A2).** The energy program's key holds the level
 registry (the level loops' batch widths, read when a program traces and in no provider
 key): before, a width-only tree re-plan left the energy program on the old width, and
