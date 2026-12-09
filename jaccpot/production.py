@@ -903,7 +903,10 @@ def _energy_fields(kinetic: float, potential: Optional[dict], base: dict) -> dic
         ``potential_self``, ``potential_external``, ``potential``, ``energy``,
         ``energy_drift`` (``(E - E0) / |E0|``), ``energy_ok`` (the potential's
         rebuild fitted its capacities) and ``energy_replans`` (the energy-only
-        re-plans it needed, #488); ``None`` where unknown or not fitted.
+        re-plans it needed, #488); ``None`` where unknown or not fitted. With a
+        time-dependent field's work ledger (``base["external_work"]``, the
+        runner's ``external_time_dependent``) also ``external_work`` (``W_t``),
+        and ``energy_drift`` is ``(E - W_t - E0) / |E0|``.
     """
     fields: dict = dict(
         potential_self=None,
@@ -922,13 +925,17 @@ def _energy_fields(kinetic: float, potential: Optional[dict], base: dict) -> dic
         w = w + potential["couple"]
     energy = float(kinetic) + w
     e0 = base.get("energy")
+    work = base.get("external_work")
+    conserved = energy if work is None else energy - float(work)
     fields.update(
         potential_self=potential["self"],
         potential_external=potential["external"],
         potential=w,
         energy=energy,
-        energy_drift=(energy - e0) / abs(e0) if e0 else None,
+        energy_drift=(conserved - e0) / abs(e0) if e0 else None,
     )
+    if work is not None:
+        fields["external_work"] = float(work)
     return fields
 
 
@@ -1923,7 +1930,8 @@ class ProductionRunner:
         ``potential(state)`` or ``potential(state, external_params)`` -> ``[N]``,
         the same contract and parameters as ``external_acceleration_fn`` (its
         gradient is minus that field). ``None``: no external potential energy
-        (``W_ext = 0``; with a field, the energy then omits it).
+        (``W_ext = 0``; with a field, the energy then omits it). With
+        ``external_time_dependent``, ``potential(state, external_params, t)``.
     callbacks : Sequence[Callable[[SegmentEdge], Optional[bool]]]
         Host-side, at every edge, in order.
     step_callback : Optional[Callable[[Any, Any], None]]
@@ -1970,6 +1978,18 @@ class ProductionRunner:
         escapers live in a tail of their own next to the bound rows' layout, so
         the decomposition, cuts, boxes and capacities are the bound rows'; the
         same semantics, ledger and diagnostics, gathered by id.
+    external_time_dependent : bool
+        The field depends on time (:mod:`jaccpot.runtime.external_time`):
+        ``external_acceleration_fn(state, external_params, t)`` (and the
+        potential likewise; ``external_params`` may be ``None``). Each segment
+        passes ``strict_run_v2`` the run's time anchor and its own step from it,
+        so step ``k``'s field is at ``t_anchor + (k - k_anchor) dt`` whatever the
+        segmentation, bit for bit. With the energy diagnostic and an
+        ``external_potential_fn`` the segments also accumulate the work the field
+        does, ``W_t = int sum m dPhi/dt dt``: the rows report it as
+        ``external_work`` and ``energy_drift`` is then ``(E - W_t - E0) / |E0|``,
+        the drift of the conserved quantity (for a steadily rotating field the
+        Jacobi energy). One card, without the escaper path, for now.
 
     Raises
     ------
@@ -2009,6 +2029,7 @@ class ProductionRunner:
         mesh: Any = None,
         scheme: Any = None,
         escapers: Optional[EscaperPolicy] = None,
+        external_time_dependent: bool = False,
     ) -> None:
         if settings.carry != "particles":
             raise ValueError(
@@ -2026,6 +2047,20 @@ class ProductionRunner:
         self.segment = segment
         self.external_acceleration_fn = external_acceleration_fn
         self.external_potential_fn = external_potential_fn
+        #: the field takes the time (``field(state, params, t)``)
+        self.external_time_dependent = bool(external_time_dependent)
+        if self.external_time_dependent:
+            if external_acceleration_fn is None:
+                raise ValueError(
+                    "external_time_dependent needs an external_acceleration_fn"
+                    "(state, external_params, t)"
+                )
+            if mesh is not None or escapers is not None:
+                raise ValueError(
+                    "a time-dependent external field (external_time_dependent) "
+                    "runs on one card without the escaper path for now (mesh=None, "
+                    "escapers=None)"
+                )
         self.callbacks = tuple(callbacks)
         self.step_callback = step_callback
         self.step_callback_stride = int(step_callback_stride)
@@ -2390,6 +2425,7 @@ class ProductionRunner:
                     masses_now,
                     handle,
                     external_params=external_arg,
+                    time=time_at(int(baselines.get("step", 0))),
                     **({} if start_live is None else {"live_rows": start_live}),
                 )
                 if start["ok"]:
@@ -2434,6 +2470,7 @@ class ProductionRunner:
                             masses_now,
                             handle,
                             external_params=external_arg,
+                            time=time_at(step_now),
                             **({} if live is None else {"live_rows": live}),
                         )
             row = _diagnostics_row(
@@ -2516,6 +2553,13 @@ class ProductionRunner:
         lengths = () if stopped else segment_lengths(missing, self.segment.steps)
         self._warn_remainder(lengths)
         external = self.external_acceleration_fn
+        # the time-dependent field's work ledger: with the energy diagnostic and
+        # the field's potential only
+        work_on = (
+            self.external_time_dependent
+            and energy_on
+            and self.external_potential_fn is not None
+        )
         ran = False
         # the gradient mode's pre-pass (gradient_plan): host copies, off by default
         recorder = self._grad_recorder
@@ -2553,6 +2597,7 @@ class ProductionRunner:
                     scheme=self.scheme,
                     **({} if live_now() is None else {"live_rows": live_now()}),
                     **self._drift_kwargs(),
+                    **self._clock_kwargs(anchor, step, work_on),
                 )
             except TreeDepthError as exc:
                 # the eager prepare's: say what the box is, with the outliers
@@ -2583,6 +2628,12 @@ class ProductionRunner:
             ran = True
             step += int(steps)
             segment_done += 1
+            if work_on and handle.external_work is not None and baselines is not None:
+                # the field's work over the segment, into the run's ledger (a
+                # host scalar per segment; restarts carry it in the baselines)
+                baselines["external_work"] = float(
+                    baselines.get("external_work", 0.0)
+                ) + float(np.asarray(jax.device_get(handle.external_work)))
             last = index == len(lengths) - 1
             retries = (
                 int(getattr(self.engine, "_strict_fused_fallback_count", 0))
@@ -2869,6 +2920,7 @@ class ProductionRunner:
         *,
         external_params: Any = None,
         live_rows: Optional[int] = None,
+        time: Optional[float] = None,
     ) -> dict:
         """The potential energies at ``state``: ``1/2 sum m phi`` and ``sum m Phi_ext``.
 
@@ -2900,6 +2952,11 @@ class ProductionRunner:
             The escaper split (``escapers=``): the first ``live_rows`` rows are the
             tree (``W_self`` is theirs), the rest escapers on the monopole
             coupling. ``None``: every row (the program as without it).
+        time : Optional[float]
+            The state's time, for a time-dependent potential
+            (``external_time_dependent``: ``potential(state, external_params,
+            t)``, ``t`` an argument of the program in the state's dtype).
+            Required there, ignored otherwise.
 
         Returns
         -------
@@ -2963,6 +3020,15 @@ class ProductionRunner:
         # one executable per commitment -- a second ~50 s compile at 25M and 1e8
         state = jax.device_put(state, masses.sharding)
         args: tuple = (state, masses, scale, external_params)
+        if self.external_time_dependent and field is not None:
+            if time is None:
+                raise ValueError(
+                    "a time-dependent external potential needs the state's time "
+                    "(potential_energy(..., time=t))"
+                )
+            import jax.numpy as jnp
+
+            args = args + (jnp.asarray(float(time), state.dtype),)
         if live_rows is not None:
             import jax.numpy as jnp
 
@@ -3013,8 +3079,14 @@ class ProductionRunner:
             else ForceParams(G=float(force_key[0]), eps2=float(force_key[1]))
         )
 
+        timed = self.external_time_dependent
+
         def energy(
-            state_in: Any, masses_in: Any, scale_in: Any, external_in: Any
+            state_in: Any,
+            masses_in: Any,
+            scale_in: Any,
+            external_in: Any,
+            time_in: Any = None,
         ) -> tuple:
             topology = prov.rebuild(state_in[:, 0], masses_in, force_scale=scale_in)
             phi = prov.potential(topology, params)
@@ -3024,9 +3096,13 @@ class ProductionRunner:
                 w_ext = jnp.zeros((), jnp.float64)
             else:
                 ext = (
-                    field(state_in)
-                    if external_in is None
-                    else field(state_in, external_in)
+                    field(state_in, external_in, time_in)
+                    if timed
+                    else (
+                        field(state_in)
+                        if external_in is None
+                        else field(state_in, external_in)
+                    )
                 )
                 w_ext = jnp.sum(m * jnp.asarray(ext).astype(jnp.float64))
             return w_self, w_ext, prov.capacity_ok(topology)
@@ -3269,6 +3345,57 @@ class ProductionRunner:
         """
         order = str(getattr(self.settings, "drift_order", "summed"))
         return {} if order == "summed" else {"drift_order": order}
+
+    def _clock_kwargs(self, anchor: tuple, step: int, work: bool = False) -> dict:
+        """``strict_run_v2``'s clock for a segment starting at ``step``.
+
+        Parameters
+        ----------
+        anchor : tuple
+            The run's time anchor ``(t_anchor, step_anchor)``.
+        step : int
+            The segment's first step.
+        work : bool
+            Also accumulate the field's work (``external_potential_fn``).
+
+        Returns
+        -------
+        dict
+            ``{}`` for a steady field (the call as before); else
+            ``external_time=(t_anchor, step - step_anchor)``, and the potential
+            with ``work``.
+        """
+        if not self.external_time_dependent:
+            return {}
+        kw: dict = {"external_time": (float(anchor[0]), int(step) - int(anchor[1]))}
+        if work:
+            kw["external_potential_fn"] = self.external_potential_fn
+        return kw
+
+    def _clocked(self, external_arg: Any, anchor: tuple, step: int) -> Any:
+        """The parameters a handle's field key hashes at ``step``.
+
+        ``strict_run_v2`` keys a time-dependent field's total by its parameters
+        AND its clock (:func:`~jaccpot.runtime.strict_carry.external_field_key`
+        of ``(params, t_anchor, k)``); a steady field's by its parameters.
+
+        Parameters
+        ----------
+        external_arg : Any
+            The field's parameters as the segments pass them.
+        anchor : tuple
+            The run's time anchor.
+        step : int
+            The step the handle stands at.
+
+        Returns
+        -------
+        Any
+            What to hash.
+        """
+        if not self.external_time_dependent:
+            return external_arg
+        return (external_arg, float(anchor[0]), int(step) - int(anchor[1]))
 
     def _restart_due(self, segment_done: int) -> Optional[str]:
         """Write the restart if one is due after ``segment_done`` segments.
@@ -3587,7 +3714,15 @@ class ProductionRunner:
         self_acceleration = internal("self_acceleration")
         field = self.external_acceleration_fn
         external = meta["external"]
-        external_key = external_field_key(field, external_arg)
+        counters = meta["counters"]
+        external_key = external_field_key(
+            field,
+            self._clocked(
+                external_arg,
+                (float(counters["anchor"][0]), int(counters["anchor"][1])),
+                int(counters["step"]),
+            ),
+        )
         acceleration = None
         if self_acceleration is None:
             pass  # no start force at all: the continuation evaluates it
