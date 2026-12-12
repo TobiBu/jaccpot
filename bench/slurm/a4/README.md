@@ -21,11 +21,17 @@ bundle's run (`$H0_ROOT/runs/<run id>/a4`) and the bundle's preflight as a depen
 The bundle's environment does the setup: `bench/slurm/h0/site.env` (account, partition, `H0_ROOT`), then
 `setup_env.sh` once.
 
-A4 needs one more value in `bench/slurm/a4/site.env`:
+A4's two extra values in `bench/slurm/a4/site.env` default to what `setup_env.sh` builds (H3), so nothing is left
+to set:
 
-* `A4_AGAMA_PY`: a python with agama, for the galaxy ICs (the bundle's venv has none);
+* `A4_AGAMA_PY`: a python with agama, for the galaxy ICs (the bundle's jobs venv has none). Default:
+  `$H0_ROOT/venv-agama/bin/python`, which `setup_env.sh` builds (Agama at `pins.env`'s `H0_AGAMA_COMMIT`; log
+  `$H0_ROOT/agama-build.log`; `H0_AGAMA=0` skips it). Any other python with agama and numpy works too.
 * `A4_ODISSEO` (an Odisseo checkout with `tools/a4_galaxy_ics.py`) defaults to the clone `setup_env.sh` makes at
   `bench/slurm/h0/pins.env`'s Odisseo commit.
+
+`submit.sh` (and `submit_all.sh` when a4 is selected) refuses before queuing anything if the IC job would need
+agama and `A4_AGAMA_PY` cannot import it.
 
 ```bash
 bash bench/slurm/a4/submit.sh --dry-run                # every sbatch command, with its dependencies

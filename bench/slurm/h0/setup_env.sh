@@ -1,7 +1,7 @@
 #!/bin/bash
 # HoreKa bundle: build the run environment ONCE, on a HoreKa login node (it needs the internet: pip and
-# GitHub over ssh). Idempotent: a step whose result is already there is checked, not redone; rerun it after
-# a `git pull` that changed pins.env (it moves the clones to the new commits).
+# GitHub over https; the repos are public). Idempotent: a step whose result is already there is checked,
+# not redone; rerun it after a `git pull` that changed pins.env (it moves the clones to the new commits).
 #
 #   bash bench/slurm/h0/setup_env.sh
 #
@@ -12,6 +12,8 @@
 #                          (a git worktree; the one-file modification is the A-B arm of job "pins")
 #   src/nornax, src/mimirax  at their pinned commits
 #   src/Odisseo            at its pinned commit (job a4's IC step only; a failed clone is a warning)
+#   venv-agama/            a second venv with agama (job a4's IC step only: bench/slurm/a4/site.env's default
+#                          A4_AGAMA_PY; H0_AGAMA=0 skips it; a failed build is a warning)
 #   bench_dir/benchmark_multigpu   the Odisseo bench harness (bench/slurm/h0/harness) + fp64 references
 #   data/                  the 25M disc + bulge IC, the fp64 reference cache and (data/big/) the 1e8 Sgr IC
 #                          and the two 1e8 restarts, STAGED FROM THE DEVELOPMENT MACHINE
@@ -96,6 +98,34 @@ checkout "$H0_MIMIRAX_URL" "$H0_MIMIRAX_COMMIT" "$H0_ROOT/src/mimirax"
 # Odisseo: only job a4's IC step runs a script of it (tools/a4_galaxy_ics.py); not fatal
 (checkout "$H0_ODISSEO_URL" "$H0_ODISSEO_COMMIT" "$H0_ROOT/src/Odisseo") \
   || log "WARNING: Odisseo not cloned at $H0_ODISSEO_COMMIT: job a4 then needs A4_ODISSEO (bench/slurm/a4/site.env)"
+
+# agama: only job a4's IC step (tools/a4_galaxy_ics.py, on the CPU partition) imports it, so it gets a venv of
+# its own and the jobs' venv stays exactly requirements.txt. From the pinned GitHub commit (PyPI's "agama"
+# is a stub that downloads Agama's master at build time). The build needs numpy at build time (hence
+# --no-build-isolation), asks before downloading Eigen / GSL (--yes answers) and compiles with -march=native:
+# HoreKa's login and CPU nodes are the same Ice Lake generation; if the IC job dies with SIGILL, rebuild on
+# a cpuonly node (srun -p cpuonly ... bash bench/slurm/h0/setup_env.sh after rm -r venv-agama). Not fatal:
+# without it only a4 needs A4_AGAMA_PY (bench/slurm/a4/site.env).
+AGAMA_VENV=$H0_ROOT/venv-agama
+if [ "${H0_AGAMA:-1}" = 1 ]; then
+  if "$AGAMA_VENV/bin/python" -c 'import agama' 2> /dev/null; then
+    log "agama: $AGAMA_VENV ($("$AGAMA_VENV/bin/python" -m pip show agama 2> /dev/null | sed -n 's/^Version: //p'))"
+  else
+    log "agama: building $AGAMA_VENV (a few minutes; log $H0_ROOT/agama-build.log)"
+    numpy_pin=$(grep -E '^numpy==' "$H0_DIR/requirements.txt" | cut -d'#' -f1 | tr -d ' ')
+    if {
+      "$H0_PYTHON" -m venv "$AGAMA_VENV" &&
+        "$AGAMA_VENV/bin/python" -m pip install --upgrade pip setuptools wheel "$numpy_pin" &&
+        "$AGAMA_VENV/bin/python" -m pip install --no-input --no-build-isolation \
+          --config-settings --build-option=--yes "agama @ $H0_AGAMA_URL/archive/$H0_AGAMA_COMMIT.zip" < /dev/null &&
+        "$AGAMA_VENV/bin/python" -c 'import agama, numpy; print("agama ok, numpy", numpy.__version__)'
+    } > "$H0_ROOT/agama-build.log" 2>&1; then
+      log "agama: built at ${H0_AGAMA_COMMIT:0:8}"
+    else
+      log "WARNING: agama build failed ($H0_ROOT/agama-build.log): job a4 then needs A4_AGAMA_PY"
+    fi
+  fi
+fi
 
 # (H2: the src/nornax-hh3 worktree of job "hh3" is retired: nornax main has HH3a's FusedClustersForce. An older
 # root may still hold it; nothing reads it.)

@@ -117,6 +117,31 @@ if [ "${SMOKE:-}" != 1 ]; then
   fi
 fi
 
+selected() {  # name default
+  if [ "$1" = preflight ]; then return 0; fi
+  if [ -n "$ONLY" ]; then [[ ",$ONLY," == *",$1,"* ]]; return; fi
+  [ "$2" = yes ] || [ "$ALL" = 1 ]
+}
+
+# a4's own checks (agama, Odisseo) BEFORE anything is queued or a run directory made: a4 is submitted last,
+# and a refusal there would leave the rest of an --all run queued without it (H3)
+if [ "$DRY" = 0 ] && [ "${SMOKE:-}" != 1 ] && selected a4 no; then
+  # shellcheck source=../a4/site.env
+  source "$H0_DIR/../a4/site.env"
+  if ! { [ -s "$A4_IC/galaxy.npz" ] && [ -s "$A4_IC/bar.npz" ] && [ -s "$A4_IC/merger.npz" ]; }; then
+    "$A4_AGAMA_PY" -c 'import agama, numpy' 2> /dev/null || {
+      echo "submit_all: a4 selected but A4_AGAMA_PY=$A4_AGAMA_PY cannot import agama: rerun setup_env.sh" \
+        "(it builds \$H0_ROOT/venv-agama; log \$H0_ROOT/agama-build.log) or set A4_AGAMA_PY in" \
+        "bench/slurm/a4/site.env" >&2
+      exit 2
+    }
+    [ -f "$A4_ODISSEO/tools/a4_galaxy_ics.py" ] || {
+      echo "submit_all: a4 selected but A4_ODISSEO=$A4_ODISSEO has no tools/a4_galaxy_ics.py" >&2
+      exit 2
+    }
+  fi
+fi
+
 RUN_ID=${H0_RUN_ID:-$(date +%Y%m%d-%H%M%S)}
 if [ "${SMOKE:-}" = 1 ]; then
   H0_RUN=$H0_ROOT/smoke/$RUN_ID
@@ -125,12 +150,6 @@ else
 fi
 [ "$DRY" = 1 ] || mkdir -p "$H0_RUN/logs"
 echo "# HoreKa bundle run $RUN_ID -> $H0_RUN (jaccpot $(git -C "$H0_JACCPOT" rev-parse --short HEAD))"
-
-selected() {  # name default
-  if [ "$1" = preflight ]; then return 0; fi
-  if [ -n "$ONLY" ]; then [[ ",$ONLY," == *",$1,"* ]]; return; fi
-  [ "$2" = yes ] || [ "$ALL" = 1 ]
-}
 
 if [ "${SMOKE:-}" = 1 ]; then
   # locally, one job after the other, on the CPU; a failed job does not stop the others. The multi-process

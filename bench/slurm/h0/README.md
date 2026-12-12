@@ -26,7 +26,7 @@ bash bench/slurm/h0/stage_data.sh USER@horeka.scc.kit.edu:/path/to/H0_ROOT      
 On a **HoreKa login node**:
 
 ```bash
-git clone git@github.com:TobiBu/jaccpot.git && cd jaccpot     # main
+git clone https://github.com/TobiBu/jaccpot.git && cd jaccpot     # main
 ws_allocate h0 60 && ws_find h0                 # a workspace for H0_ROOT (~30 GB with the big data)
 $EDITOR bench/slurm/h0/site.env                 # H0_ACCOUNT, H0_ROOT (and H0_MODULES if no python3.12),
                                                 # or export H0_ACCOUNT / H0_ROOT in the shell instead
@@ -39,8 +39,9 @@ bash bench/slurm/h0/collect.sh                  # after the jobs: one tarball + 
 ```
 
 A subset: `submit_all.sh --only preflight,pins,scaling_a` (the preflight is always added). The A4 accuracy suite
-is not in the default set (it needs `A4_AGAMA_PY`, a python with agama, in `bench/slurm/a4/site.env`, and its
-own budget, below): `submit_all.sh --only a4` or `--all`. Options for it go through `A4_ARGS`
+is not in the default set (it has its own budget, below): `submit_all.sh --only a4` or `--all` (the default set
+plus a4: the whole bundle). Its python with agama is the `venv-agama` that `setup_env.sh` builds (H3;
+`bench/slurm/a4/site.env`'s `A4_AGAMA_PY` overrides it). Options for it go through `A4_ARGS`
 (e.g. `A4_ARGS="--tier 1card"`). If a job runs out of time or fails, resubmit into the same run: rows already
 written are skipped.
 

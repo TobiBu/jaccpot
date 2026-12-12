@@ -11,9 +11,12 @@
 # segment per call; L2's operating point: clipped Plummer, cells of 64, cell_min_level 8, p6, theta 0.8,
 # unnamed caps, arena 0.88, step = min of 3 calls of 4 steps) with --drift-order:
 #   legacy    x + v dt + 0.5 a dt**2 left to right (every run before A3; GalaxySettings(drift_order="legacy"))
-#   summed    x + (v dt + 0.5 a dt**2) (the default since A3)
+#   summed    x + dt (v + (0.5 dt) a) (the default since A3; jaccpot.runtime.fmm_state.drift_positions), the
+#             drift and the kick each in a kernel of their own (_isolated: optimization_barrier on operands and
+#             result, so every program forms the same FMAs -- #516's fix)
 # A-B-A-B: legacy, summed, legacy_b, summed_b -- each arm's two samples are its own A-vs-A control (the run's
-# noise envelope). A3's gate 3: summed's 1e8 step within +10 % of legacy's (expected: equal; no array is added).
+# noise envelope). A3's gate 3: summed's 1e8 step within +10 % of legacy's. No array is added (local 1e8 peak:
+# 253.1 vs 253.5 B/p under dehnen_error); the barriers cost one elementwise pass each for drift and kick.
 #
 # Rows (tag = <mac>_<N>_<arm>):
 #   geo_*   the geometric Dehnen MAC at theta 0.8 (the bench's default; the L2 pin's operating point)

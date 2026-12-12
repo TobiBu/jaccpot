@@ -80,6 +80,15 @@ if [ "$DRY" = 0 ]; then
     [ "${!v}" != CHANGE_ME ] || { echo "set $v (bench/slurm/h0/site.env or bench/slurm/a4/site.env)" >&2; exit 2; }
   done
   [ -f "$H0_ROOT/setup.done" ] || { echo "run bench/slurm/h0/setup_env.sh first" >&2; exit 2; }
+  # the IC job needs agama unless every IC is there already (refuse now, not an hour into the queue)
+  if [ "$ICS" = 1 ] && ! { [ -s "$A4_IC/galaxy.npz" ] && [ -s "$A4_IC/bar.npz" ] && [ -s "$A4_IC/merger.npz" ]; }; then
+    "$A4_AGAMA_PY" -c 'import agama, numpy' 2> /dev/null || {
+      echo "A4_AGAMA_PY=$A4_AGAMA_PY cannot import agama: rerun bench/slurm/h0/setup_env.sh (it builds" \
+        "\$H0_ROOT/venv-agama; see \$H0_ROOT/agama-build.log) or set A4_AGAMA_PY in bench/slurm/a4/site.env" >&2
+      exit 2
+    }
+    [ -f "$A4_ODISSEO/tools/a4_galaxy_ics.py" ] || { echo "A4_ODISSEO=$A4_ODISSEO has no tools/a4_galaxy_ics.py" >&2; exit 2; }
+  fi
 fi
 RUN=${A4_RUN:-$H0_ROOT/a4/$(date +%Y%m%d-%H%M%S)}
 COMMON=(-A "$H0_ACCOUNT" --chdir="$JACCPOT")
