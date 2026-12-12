@@ -1,9 +1,14 @@
 #!/bin/bash
-# HoreKa bundle: build the run environment ONCE, on a HoreKa login node (it needs the internet: pip and
-# GitHub over https; the repos are public). Idempotent: a step whose result is already there is checked,
-# not redone; rerun it after a `git pull` that changed pins.env (it moves the clones to the new commits).
+# HoreKa bundle: build the run environment ONCE, as a job on the CPU partition (it needs the internet: pip
+# and GitHub over https, the repos are public; hk2's compute nodes reach both, probed 2026-12-13). HoreKa allows
+# no pip builds or compiles on its login nodes, so on HoreKa submit it:
 #
-#   bash bench/slurm/h0/setup_env.sh
+#   bash bench/slurm/h0/setup_env.sh --submit     # sbatch on H0_CPU_PARTITION (8 cores, <= 1.5 h); log
+#                                                 # $H0_ROOT/logs/h0-setup-<id>.out, then setup.done
+#   bash bench/slurm/h0/setup_env.sh              # runs here (inside that job; or a machine without the rule)
+#
+# Idempotent: a step whose result is already there is checked, not redone; resubmit it after a `git pull`
+# that changed pins.env (it moves the clones to the new commits).
 #
 # Builds under $H0_ROOT (site.env):
 #   venv/                  python -m venv (NO --system-site-packages) with requirements.txt, --no-deps
@@ -27,8 +32,18 @@ source "$H0_DIR/site.env"
 # shellcheck source=pins.env
 source "$H0_DIR/pins.env"
 if [ "$H0_ROOT" = CHANGE_ME ]; then
-  echo "setup_env: set H0_ROOT in $H0_DIR/site.env first (a workspace: ws_allocate h0 60)" >&2
+  echo "setup_env: set H0_ROOT in $H0_DIR/site.local.env first (a workspace: ws_allocate h0 60)" >&2
   exit 2
+fi
+if [ "${1:-}" = --submit ]; then
+  [ "$H0_ACCOUNT" != CHANGE_ME ] || { echo "setup_env: set H0_ACCOUNT in $H0_DIR/site.local.env first" >&2; exit 2; }
+  mkdir -p "$H0_ROOT/logs"
+  # shellcheck disable=SC2086
+  id=$(sbatch --parsable --job-name=h0-setup --account="$H0_ACCOUNT" --partition="$H0_CPU_PARTITION" \
+    --nodes=1 --ntasks=1 --cpus-per-task=8 --mem=32G --time=01:30:00 --chdir="$H0_DIR" \
+    --output="$H0_ROOT/logs/%x-%j.out" $H0_SBATCH_EXTRA --wrap="bash $H0_DIR/setup_env.sh")
+  echo "setup_env: job ${id%%;*} on $H0_CPU_PARTITION; log $H0_ROOT/logs/h0-setup-${id%%;*}.out; done when $H0_ROOT/setup.done is newer"
+  exit 0
 fi
 if [ -n "${H0_MODULES:-}" ]; then
   # shellcheck disable=SC2086
@@ -103,12 +118,14 @@ checkout "$H0_MIMIRAX_URL" "$H0_MIMIRAX_COMMIT" "$H0_ROOT/src/mimirax"
 # its own and the jobs' venv stays exactly requirements.txt. From the pinned GitHub commit (PyPI's "agama"
 # is a stub that downloads Agama's master at build time). The build needs numpy at build time (hence
 # --no-build-isolation), asks before downloading Eigen / GSL (--yes answers) and compiles with -march=native:
-# HoreKa's login and CPU nodes are the same Ice Lake generation; if the IC job dies with SIGILL, rebuild on
-# a cpuonly node (srun -p cpuonly ... bash bench/slurm/h0/setup_env.sh after rm -r venv-agama). Not fatal:
-# without it only a4 needs A4_AGAMA_PY (bench/slurm/a4/site.env).
+# built by the setup job on H0_CPU_PARTITION, the partition the IC job runs on (if the IC job dies with SIGILL
+# all the same: rm -r venv-agama, resubmit setup_env.sh --submit). AGAMA_OK in the venv records that the import
+# passed here; submit_all.sh / a4's submit.sh check for it (no Python on the login node). Not fatal: without
+# it only a4 needs A4_AGAMA_PY (bench/slurm/a4/site.env).
 AGAMA_VENV=$H0_ROOT/venv-agama
 if [ "${H0_AGAMA:-1}" = 1 ]; then
   if "$AGAMA_VENV/bin/python" -c 'import agama' 2> /dev/null; then
+    date -Is > "$AGAMA_VENV/AGAMA_OK"
     log "agama: $AGAMA_VENV ($("$AGAMA_VENV/bin/python" -m pip show agama 2> /dev/null | sed -n 's/^Version: //p'))"
   else
     log "agama: building $AGAMA_VENV (a few minutes; log $H0_ROOT/agama-build.log)"
@@ -120,6 +137,7 @@ if [ "${H0_AGAMA:-1}" = 1 ]; then
           --config-settings --build-option=--yes "agama @ $H0_AGAMA_URL/archive/$H0_AGAMA_COMMIT.zip" < /dev/null &&
         "$AGAMA_VENV/bin/python" -c 'import agama, numpy; print("agama ok, numpy", numpy.__version__)'
     } > "$H0_ROOT/agama-build.log" 2>&1; then
+      date -Is > "$AGAMA_VENV/AGAMA_OK"
       log "agama: built at ${H0_AGAMA_COMMIT:0:8}"
     else
       log "WARNING: agama build failed ($H0_ROOT/agama-build.log): job a4 then needs A4_AGAMA_PY"
@@ -164,7 +182,7 @@ import jax, jaccpot, yggdrax, nornax, mimirax, optax, equinox, diffrax
 import os
 for m in (jaccpot, yggdrax, nornax, mimirax):
     print(f"{m.__name__:8s} {os.path.dirname(m.__file__)}")
-print("jax", jax.__version__, "devices (login node, CPU):", jax.devices())
+print("jax", jax.__version__, "devices (CPU, no card here):", jax.devices())
 PYIMP
 { date -Is; git -C "$H0_DIR" rev-parse HEAD; } > "$H0_ROOT/setup.done"
 log "done. Next: bash bench/slurm/h0/submit_all.sh --dry-run, then without --dry-run"

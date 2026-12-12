@@ -3,7 +3,8 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=4
 #SBATCH --gres=gpu:4
-#SBATCH --exclusive
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=0
 #SBATCH --time=04:00:00
 #SBATCH --output=m3-chain-%j.out
 # M3/M5: a run longer than one job's walltime, as a chain of jobs that each continue from the newest committed

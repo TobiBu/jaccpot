@@ -3,7 +3,8 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=4
 #SBATCH --gres=gpu:4
-#SBATCH --exclusive
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=0
 #SBATCH --time=03:30:00
 #SBATCH --output=m2g-node1-%j.out
 # M2G on ONE node: 4 processes x 1 GPU (jax.distributed, initialize() from the SLURM step) against

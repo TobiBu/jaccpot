@@ -287,3 +287,29 @@ def ladder_jobs(name: str, tier: str, root: str, ic_dir: str = "$A4_IC") -> list
             cmd += _SMOKE[PROBLEMS[problem].units]
         jobs.append(" ".join(cmd))
     return jobs
+
+
+TIERS = ("horeka-1card", "horeka-node")
+
+
+def ladder_table() -> str:
+    """``tier<TAB>ladder<TAB>rungs`` per line, every tier: ``bench/slurm/a4/ladders.tsv``.
+
+    ``bench/slurm/a4/submit.sh`` sizes its job arrays from that file, so it runs no Python on the
+    login node (HoreKa's policy); ``tests/unit/test_a4_ladder_table.py`` keeps it equal to this.
+
+    Returns
+    -------
+    str
+        The table, one line per ladder, newline-terminated.
+    """
+    return "".join(
+        f"{tier}\t{name}\t{len(ladder_spec(name, tier)[2])}\n"
+        for tier in TIERS
+        for name in ladder_names(tier)
+    )
+
+
+if __name__ == "__main__":
+    # python -m bench.accuracy.ladders > bench/slurm/a4/ladders.tsv
+    print(ladder_table(), end="")

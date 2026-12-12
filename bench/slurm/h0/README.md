@@ -14,28 +14,36 @@ cards are for functional and accuracy work.
 
 ## What you run
 
-On the **development machine** (once; the data is not in any repo):
+HoreKa's rules shape the steps (H4, 2026-12-13): no `--exclusive` (every allocated core is billed: each job asks
+for the cores it uses, `site.env`), no Python, pip, git or compiles on the login node (setup and collect run as
+jobs on the CPU partition), code synced with rsync. On hk2 the GPU partition is `gpu-h100` (4x H100 per node;
+the A100 partition `accelerated` is gone) and the CPU partition `cpu`; the compute nodes reach GitHub and PyPI.
+
+On the **development machine** (the code and the data; neither is cloned on HoreKa):
 
 ```bash
-cd ~/jaccpot            # any checkout of main
-bash bench/slurm/h0/stage_data.sh USER@horeka.scc.kit.edu:/path/to/H0_ROOT            # 12.4 GB, everything
-# or: bash bench/slurm/h0/stage_data.sh --no-big USER@...:/path/to/H0_ROOT            # 575 MB; jobs escaper,
-#     mesc_node1/2 and a1 then skip (they need the 1e8 Sgr IC / the two 1e8 restarts under data/big/)
+cd ~/jaccpot                                    # any checkout of main
+$EDITOR bench/slurm/h0/site.local.env           # untracked: H0_ACCOUNT=${H0_ACCOUNT:-hk-project-...} and
+                                                # H0_ROOT=${H0_ROOT:-<the workspace, ws_find h0>}
+bash bench/slurm/h0/stage_code.sh hk2-x86:<H0_ROOT>      # jaccpot main (+ .git, + site.local.env) -> <H0_ROOT>/jaccpot
+bash bench/slurm/h0/stage_data.sh hk2-x86:<H0_ROOT>      # 12.4 GB, everything
+# or: bash bench/slurm/h0/stage_data.sh --no-big ...     # 575 MB; jobs escaper, mesc_node1/2 and a1 then skip
+#     (they need the 1e8 Sgr IC / the two 1e8 restarts under data/big/)
 ```
 
-On a **HoreKa login node**:
+On a **HoreKa login node** (`ws_allocate h0 60` once: the workspace is H0_ROOT, ~30 GB with the big data; keep
+everything large there, not in `$HOME`):
 
 ```bash
-git clone https://github.com/TobiBu/jaccpot.git && cd jaccpot     # main
-ws_allocate h0 60 && ws_find h0                 # a workspace for H0_ROOT (~30 GB with the big data)
-$EDITOR bench/slurm/h0/site.env                 # H0_ACCOUNT, H0_ROOT (and H0_MODULES if no python3.12),
-                                                # or export H0_ACCOUNT / H0_ROOT in the shell instead
-bash bench/slurm/h0/setup_env.sh                # once: venv, pinned siblings, harness, data check (~5 min)
-bash bench/slurm/h0/submit_all.sh --list        # the job table
-bash bench/slurm/h0/submit_all.sh --dry-run     # look at the sbatch commands and the worst-case node-hours
+cd <H0_ROOT>/jaccpot
+bash bench/slurm/h0/setup_env.sh --submit       # once: a CPU job (~10-20 min): venv, pinned siblings, agama,
+                                                # harness, data check; done when <H0_ROOT>/setup.done appears
+bash bench/slurm/h0/submit_all.sh --list        # the job table (cards 1: a one-card job, one GPU of a node)
+bash bench/slurm/h0/submit_all.sh --dry-run     # the sbatch commands and the worst-case GPU-hours
                                                 # (with --all / --only a4, a4 prints its own worst-case line)
 bash bench/slurm/h0/submit_all.sh               # the default set: preflight first, the rest afterok on it
-bash bench/slurm/h0/collect.sh                  # after the jobs: one tarball + SUMMARY.md
+sacct -X -j <first id> --format=JobID,ReqTRES%50,AllocTRES%50   # what a job was billed (cores come in pairs)
+bash bench/slurm/h0/collect.sh --submit         # after the jobs: a CPU job writes one tarball + SUMMARY.md
 ```
 
 A subset: `submit_all.sh --only preflight,pins,scaling_a` (the preflight is always added). The A4 accuracy suite
@@ -86,8 +94,12 @@ IC job on the CPU partition) into `$H0_ROOT/a4/ics` once.
 
 ## The jobs
 
-Every job takes **exclusive** nodes of `H0_PARTITION` (4x A100-40GB, NVLink), all of their host memory and its
-own `--time`. The `preflight` job runs first; the others start `afterok` on it (`H0_SERIAL=1`: also one after
+Every job takes what it uses of `H0_PARTITION` and its own `--time`, never `--exclusive` (`site.env`): a
+**one-card job** (`--list`: cards 1) one GPU, `H0_ONE_CARD_CPUS` (8) cores and `H0_ONE_CARD_MEM` (125 GB) of a
+node whose other cards may run other users' jobs, so its timings share the host with them (`grad`, listed in
+`H0_WHOLE_NODE_JOBS`, takes the whole node: its offload rows time the PCIe link); **every other job** whole nodes'
+four GPUs, all of their host memory (`--mem=0`) and 4 cores per GPU. The tables below still say "nodes x
+tasks": a one-card job's "1 x 1" is one GPU. The `preflight` job runs first; the others start `afterok` on it (`H0_SERIAL=1`: also one after
 the other). Each job writes `provenance.json` first (commits and status of every checkout, package versions,
 the CUDA plugin's path, host, CPU, GPU model / driver / clocks / NVLink topology, the environment) and a `DONE`
 file last; a job whose staged data is missing writes `SKIPPED` and ends at once. Jobs with several tasks per
@@ -124,15 +136,17 @@ the batch step.
 | `m3_node4` | 4 x 4 | M3 at **1e9**: written by 16 x 1 GPU (6.25e7 per card), restored on the same 16 and elastically on 12 (3 nodes) and 8 (2 nodes, 1.25e8 per card: past the mesh's per-card ceiling on 40 GB, recorded either way) | 4 steps | ~1 h | 2:00 |
 | `m4_node1` | 1 x 4 | M4 (`bench/slurm/m4/node1.sbatch`, `bench/m4_exchange_cuts.py`): the LET exchange vs all_gather x work vs count cuts as 4 x 1 GPU through the production runner, disc + bulge (galaxy preset), 1e7 all four combinations, 1e8 the default vs LET + work cuts; per arm the step wall, the LET rows vs the all_gather's, the work imbalance before / after each rebalance, momentum | 6 | 1.5-2 h | 3:00 |
 | `m4_node2` | 2 x 4 | M4 over two nodes: the same arms as 8 x 1 GPU (1e7 at 1.25e6 per GPU, 2e8 at 2.5e7 per GPU); with node1 the 4 -> 8 GPU trend of the LET's rows and of the walls (NVLink + InfiniBand) | 6 | 1.5-2 h | 3:00 |
-| `a4` | arrays | the A4 accuracy suite (delegated to `bench/slurm/a4/submit.sh`, its README has the ladders): an IC job (CPU partition, agama), one job array per ladder and tier (1-card tier: one A100 per rung; node tier: one exclusive node per rung), the summary; afterok the preflight | 53 + 21 rungs | see below | per ladder |
+| `a4` | arrays | the A4 accuracy suite (delegated to `bench/slurm/a4/submit.sh`, its README has the ladders): an IC job (CPU partition, agama), one job array per ladder and tier (1-card tier: one GPU per rung; node tier: one whole node per rung), the summary; afterok the preflight | 53 + 21 rungs | see below | per ladder |
 
 The per-track READMEs (`bench/slurm/{m1,m2g,mesc,a4,m3}/README.md`) say what each arm measures and what to look
 for; their scripts are what these jobs run.
 
-## The node-hour budget
+## The GPU-hour budget
 
-**The default set: ~76.5 node-hours expected, at most ~145 if every job hit its limit** (`submit_all.sh
---dry-run` prints the worst case for what it would submit). The expected walls come from the same rows on the
+**The default set: ~76.5 node-hours expected, at most ~145 if every job hit its limit**, as whole nodes (the
+budget before H4: ~308 GPU-hours, ~580 worst). Since H4 the ten one-card jobs other than `grad` take one GPU instead of
+four: ~231 GPU-hours expected (25.8 of them one-card), 432 worst;
+`submit_all.sh --dry-run` prints the worst case in GPU-hours for what it would submit. The expected walls come from the same rows on the
 local shared A100s and from each job's own estimate (compile and setup dominate the multi-GPU rows: 2-10 min
 each); HoreKa's dedicated cards should be faster, not slower. Per job, expected (worst): forward 9 (16), mgrad
 7.5 (12), scaling_b 6.5 (12), grad 4.5 (9), scaling_a 3.5 (8), scaling_mp 3 (6), a1 2.5 (6), a3 2 (4), hh 1.75 (3), hh3 2.5 (4), hh4a 2.5 (5), hh4c 3.5 (7), m2g 4

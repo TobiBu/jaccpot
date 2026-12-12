@@ -2,8 +2,9 @@
 #SBATCH --job-name=a4-ics
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=76
-#SBATCH --time=04:00:00
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=64G
+#SBATCH --time=06:00:00
 #SBATCH --output=a4-ics-%j.out
 # A4 galaxy ICs at the ladders' largest N (agama; Odisseo tools/a4_galaxy_ics.py): every rung takes a
 # per-component prefix, so the rungs are nested subsamples of one realisation. Skips an existing file.

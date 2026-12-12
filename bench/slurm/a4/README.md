@@ -4,7 +4,7 @@ Track A4 of the multi-node accuracy plan (`~/.claude/plans/multinode-accuracy-de
 standard problems' convergence ladders (`bench/accuracy/ladders.py`) in two tiers:
 
 * **`horeka-1card`**: one A100 per rung, an array task on a quarter node;
-* **`horeka-node`**: one exclusive node per rung, the runner's multi-GPU mode on its 4 A100s.
+* **`horeka-node`**: one whole node per rung (all 4 GPUs, 16 cores, no `--exclusive`), the runner's multi-GPU mode on its 4 GPUs.
 
 Every rung scores the production force against the exact-order reference force
 (`jaccpot.verification.reference_force`). That reference is the same number on any device count, so a node
@@ -52,10 +52,10 @@ baseline (`check.txt` beside `result.json`).
 
 | job | resources | what |
 | --- | --- | --- |
-| `ics` | `cpuonly`, 1 node, 4 h | the galaxy ICs at the ladders' largest N, generated once into `A4_IC`: `galaxy.npz` 2e8, `bar.npz` 1e8, `merger.npz` 2 x 1e8. Skipped when they exist. About 1-1.5 h (the 2026-10-31 1.6e8 disc took 21 min). |
-| `card1` (array per ladder) | 1 A100, 19 cores, 125 GB | one rung per task (`suite.py ladder NAME --index $SLURM_ARRAY_TASK_ID`) |
-| `node` (array per ladder) | 1 exclusive node | one rung per task, `--devices 4` |
-| `summary` | `cpuonly`, 30 min, `afterany` on every array | `suite.py summarize all` per tier, plus the checks and the skipped rungs |
+| `ics` | `cpu` (`H0_CPU_PARTITION`), 16 cores, 64 GB, 6 h | the galaxy ICs at the ladders' largest N, generated once into `A4_IC`: `galaxy.npz` 2e8, `bar.npz` 1e8, `merger.npz` 2 x 1e8. Skipped when they exist. About 1-1.5 h (the 2026-10-31 1.6e8 disc took 21 min). |
+| `card1` (array per ladder) | 1 GPU, 8 cores, `H0_ONE_CARD_MEM` (125 GB) | one rung per task (`suite.py ladder NAME --index $SLURM_ARRAY_TASK_ID`) |
+| `node` (array per ladder) | 1 whole node (4 GPUs, 16 cores) | one rung per task, `--devices 4` |
+| `summary` | `cpu`, 30 min, `afterany` on every array | `suite.py summarize all` per tier, plus the checks and the skipped rungs |
 
 The ladders, with their `--time` (the longest rung x ~1.5, from about 1 s/step at 1e8 on one A100 and linear
 scaling in N above ~1e6):

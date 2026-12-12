@@ -1,7 +1,9 @@
 #!/bin/bash
 # HoreKa bundle: after the jobs, one tarball + SUMMARY.md to send back (every job, a4 included).
 #
-#   bash bench/slurm/h0/collect.sh                 # the newest run under $H0_ROOT/runs
+#   bash bench/slurm/h0/collect.sh --submit [RUN_DIR]   # ON HOREKA: as a job on H0_CPU_PARTITION (4 cores,
+#                                                  # <= 1 h; the summaries run Python, which the login node forbids)
+#   bash bench/slurm/h0/collect.sh                 # here: the newest run under $H0_ROOT/runs
 #   bash bench/slurm/h0/collect.sh RUN_DIR         # a given run (or a SMOKE run under $H0_ROOT/smoke)
 #   H0_COLLECT_TRACES=1 bash ...                   # also the profiler traces (grad; can be GBs)
 #
@@ -10,6 +12,18 @@
 # summary -- but not the position dumps (dump_*) and .npz arrays (GBs, and nothing the summary reads).
 set -euo pipefail
 H0_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+if [ "${1:-}" = --submit ]; then
+  # shellcheck source=site.env
+  source "$H0_DIR/site.env"
+  shift
+  mkdir -p "$H0_ROOT/logs"
+  # shellcheck disable=SC2086
+  id=$(sbatch --parsable --job-name=h0-collect --account="$H0_ACCOUNT" --partition="$H0_CPU_PARTITION" \
+    --nodes=1 --ntasks=1 --cpus-per-task=4 --mem=16G --time=01:00:00 --chdir="$H0_DIR" \
+    --output="$H0_ROOT/logs/%x-%j.out" $H0_SBATCH_EXTRA --wrap="bash $H0_DIR/collect.sh ${1:-}")
+  echo "collect: job ${id%%;*} on $H0_CPU_PARTITION; log $H0_ROOT/logs/h0-collect-${id%%;*}.out"
+  exit 0
+fi
 # shellcheck source=env.sh
 source "$H0_DIR/env.sh"
 RUN=${1:-$(ls -d "$H0_ROOT"/runs/*/ 2> /dev/null | sort | tail -1)}

@@ -10,3 +10,5 @@ dist/
 .ipynb_checkpoints/
 .venv/
 bench/results/distributed_ceiling/_oracle_cache/
+# the HoreKa bundle: one user's account and workspace (bench/slurm/h0/site.env)
+bench/slurm/h0/site.local.env
