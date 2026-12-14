@@ -36,7 +36,7 @@
 # continuation steps the summed drift (today's default) and the restore warns that the drift order differs.
 #
 # The restart files (copy them to $DATA first, ~4.7 GB each):
-#   /export/scratch/tbuck/bar-2026-10-31/stall_a/restart_3.npz          -> $DATA/bar_restart_3.npz
+#   /export/scratch/tbuck/odisseo_ic/bar_restart_3.npz (was bar-2026-10-31/stall_a/restart_3.npz) -> $DATA/bar_restart_3.npz
 #   /export/scratch/tbuck/merger-2026-10-31/s1_main/restart_final_136.npz -> $DATA/merger_restart_136.npz
 #
 #SBATCH --job-name=jaccpot-a1-dehnen-error-stall
