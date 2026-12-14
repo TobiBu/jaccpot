@@ -210,7 +210,9 @@ def _pin(root: Path, tag: str, pin: str):
 
 
 def section_pins(o: Out, run: Path, prov) -> None:
-    o("## 1. Single-card speed pins L1-L3 (one card of an exclusive node)")
+    o(
+        "## 1. Single-card speed pins L1-L3 (one card; provenance.json has the allocation)"
+    )
     o()
     root = run / "pins" / "pins"
     if not root.is_dir():
@@ -973,8 +975,9 @@ def main() -> int:
     o(f"# HoreKa bundle run: {run.name}")
     o()
     o(
-        f"Run directory `{run}`. Written by `bench/slurm/h0/summarize.py`. Timings are from exclusive nodes; "
-        "every row carries its job's provenance in `rows.jsonl`."
+        f"Run directory `{run}`. Written by `bench/slurm/h0/summarize.py`. Each job held the cards it used "
+        "(one-card jobs: one GPU of a shared node; the rest: whole nodes, never --exclusive): every row carries "
+        "its job's provenance (GPU model, the SLURM allocation) in `rows.jsonl`."
     )
     o()
     section_provenance(o, run, provs)

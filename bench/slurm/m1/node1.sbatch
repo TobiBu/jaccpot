@@ -3,7 +3,8 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=4
 #SBATCH --gres=gpu:4
-#SBATCH --exclusive
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=0
 #SBATCH --time=02:00:00
 #SBATCH --output=m1-node1-%j.out
 # M1 on ONE node: momentum of the multi-GPU runner, local vs cross part, 200 steps (2 x 100, dt 1e-3),

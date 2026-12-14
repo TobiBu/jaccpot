@@ -41,7 +41,8 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gres=gpu:4
-#SBATCH --exclusive
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=0
 #SBATCH --time=16:00:00
 #SBATCH --output=%x-%j.out
 

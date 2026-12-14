@@ -3,7 +3,8 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=4
 #SBATCH --gres=gpu:4
-#SBATCH --exclusive
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=0
 #SBATCH --time=03:00:00
 #SBATCH --output=m4-node1-%j.out
 # M4 on ONE node: 4 processes x 1 GPU, the LET exchange vs all_gather and work cuts vs count cuts

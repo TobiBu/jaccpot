@@ -82,9 +82,12 @@ if [ "$DRY" = 0 ]; then
   [ -f "$H0_ROOT/setup.done" ] || { echo "run bench/slurm/h0/setup_env.sh first" >&2; exit 2; }
   # the IC job needs agama unless every IC is there already (refuse now, not an hour into the queue)
   if [ "$ICS" = 1 ] && ! { [ -s "$A4_IC/galaxy.npz" ] && [ -s "$A4_IC/bar.npz" ] && [ -s "$A4_IC/merger.npz" ]; }; then
-    "$A4_AGAMA_PY" -c 'import agama, numpy' 2> /dev/null || {
-      echo "A4_AGAMA_PY=$A4_AGAMA_PY cannot import agama: rerun bench/slurm/h0/setup_env.sh (it builds" \
-        "\$H0_ROOT/venv-agama; see \$H0_ROOT/agama-build.log) or set A4_AGAMA_PY in bench/slurm/a4/site.env" >&2
+    # agama was imported by the setup JOB, which then wrote AGAMA_OK in the venv (no Python on the login node)
+    agama_ok=$(dirname "$(dirname "$A4_AGAMA_PY")")/AGAMA_OK
+    [ -f "$agama_ok" ] || {
+      echo "A4_AGAMA_PY=$A4_AGAMA_PY: no $agama_ok (the job of bench/slurm/h0/setup_env.sh --submit writes it" \
+        "'import agama' passed there; log \$H0_ROOT/agama-build.log). Your own python: check it in a job," \
+        "then touch that file" >&2
       exit 2
     }
     [ -f "$A4_ODISSEO/tools/a4_galaxy_ics.py" ] || { echo "A4_ODISSEO=$A4_ODISSEO has no tools/a4_galaxy_ics.py" >&2; exit 2; }
@@ -100,7 +103,7 @@ submit() {  # submit NAME SBATCH_ARGS...: prints the command; on a real run, the
   echo "sbatch ${COMMON[*]} ${EXTRA[*]} $*" >&2
   if [ "$DRY" = 1 ]; then echo "DRY_$name"; return 0; fi
   mkdir -p "$RUN/logs"
-  sbatch --parsable "${COMMON[@]}" "${EXTRA[@]}" "$@"
+  sbatch --parsable "${COMMON[@]}" "${EXTRA[@]}" "$@" < /dev/null
 }
 dep=${A4_DEPENDENCY:+--dependency=$A4_DEPENDENCY}
 if [ "$ICS" = 1 ]; then
@@ -114,11 +117,13 @@ min_card=0   # worst case: every array task hits its --time (1-card tier: GPU-mi
 min_node=0
 for tier in horeka-1card horeka-node; do
   case $TIER in 1card) [ "$tier" = horeka-1card ] || continue ;; node) [ "$tier" = horeka-node ] || continue ;; both) ;; *) echo "--tier 1card|node|both" >&2; exit 2 ;; esac
-  sb=$DIR/card1.sbatch; col=1; mem=(--mem=125G)
+  sb=$DIR/card1.sbatch; col=1; mem=(--mem="$H0_ONE_CARD_MEM")
   if [ "$tier" = horeka-node ]; then sb=$DIR/node.sbatch; col=2; mem=(--mem="$H0_MEM"); fi
-  for ladder in $(python3 -c "import sys; sys.path.insert(0, '$JACCPOT'); from bench.accuracy.ladders import ladder_names; print(' '.join(ladder_names('$tier')))"); do
+  # the ladders and their rung counts from ladders.tsv (python -m bench.accuracy.ladders; a unit test keeps it
+  # current): no Python on the login node (HoreKa's policy)
+  while IFS=$'\t' read -r t ladder n; do
+    [ "$t" = "$tier" ] || continue
     [ -z "$ONLY" ] || [[ ",$ONLY," == *",$ladder,"* ]] || continue
-    n=$(cd "$JACCPOT" && python3 -c "import sys; sys.path.insert(0, '.'); from bench.accuracy.ladders import ladder_spec; print(len(ladder_spec('$ladder', '$tier')[2]))")
     wall=$(awk -v c="$col" '{print $c}' <<<"${WALL[$ladder]:-08:00:00 08:00:00}")
     id=$(submit "$ladder" -p "$H0_PARTITION" --array=0-$((n - 1)) --time="$wall" "${mem[@]}" $dep \
          --job-name="a4-$ladder" --output="$RUN/logs/%x-%A_%a.out" \
@@ -127,7 +132,7 @@ for tier in horeka-1card horeka-node; do
     IFS=: read -r hh mm _ <<< "$wall"
     if [ "$tier" = horeka-node ]; then min_node=$((min_node + n * (10#$hh * 60 + 10#$mm)))
     else min_card=$((min_card + n * (10#$hh * 60 + 10#$mm))); fi
-  done
+  done < "$DIR/ladders.tsv"
 done
 deps=$(IFS=:; echo "${arrays[*]}")
 submit summary -p "$A4_CPU_PARTITION" --export="$EXPORT" --dependency=afterany:"$deps" --output="$RUN/logs/%x-%j.out" \

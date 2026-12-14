@@ -3,7 +3,8 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=4
 #SBATCH --gres=gpu:4
-#SBATCH --exclusive
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=0
 #SBATCH --time=03:00:00
 #SBATCH --output=mesc-node1-%j.out
 # MESC on ONE node: the full unclipped 1e8 Sgr IC as 4 processes x 1 GPU with escapers (r_escape 80),

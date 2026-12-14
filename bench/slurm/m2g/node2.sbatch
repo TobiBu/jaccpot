@@ -3,7 +3,8 @@
 #SBATCH --nodes=2
 #SBATCH --ntasks-per-node=4
 #SBATCH --gres=gpu:4
-#SBATCH --exclusive
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=0
 #SBATCH --time=02:00:00
 #SBATCH --output=m2g-node2-%j.out
 # M2G across TWO nodes: 8 processes x 1 GPU (the first multi-node run; functional). No single-process
