@@ -19,7 +19,9 @@ H0_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 IC=${H0_SRC_IC:-/export/scratch/tbuck/odisseo_ic/disk_bulge_25m.npz}
 REF=${H0_SRC_REF:-/export/home/tbuck/Odisseo-bench-multigpu/benchmark_multigpu/artifacts/reference}
 SGR=${H0_SRC_SGR:-/export/scratch/tbuck/mn-scratch/a2/sgr/sgr_light_1e8_noclip.npz}
-BAR=${H0_SRC_BAR_RESTART:-/export/scratch/tbuck/bar-2026-10-31/stall_a/restart_3.npz}
+# the bar restart lives beside the 25M IC since 2026-12-14 (its run directory, bar-2026-10-31/stall_a, was
+# deleted in a scratch cleanup; same bytes, data.sha256)
+BAR=${H0_SRC_BAR_RESTART:-/export/scratch/tbuck/odisseo_ic/bar_restart_3.npz}
 MERGER=${H0_SRC_MERGER_RESTART:-/export/scratch/tbuck/merger-2026-10-31/s1_main/restart_final_136.npz}
 BIG=1
 if [ "${1:-}" = --no-big ]; then BIG=0; shift; fi
