@@ -63,7 +63,13 @@ from jaxtyping import Array
 
 from ..softening import support_factor
 from ._lane_platform import on_lane_platform, on_lane_platform_of_solver
-from ._large_n_pipeline import evaluate_large_n_potential, evaluate_large_n_state
+from ._large_n_pipeline import (
+    evaluate_large_n_farfield_accelerations,
+    evaluate_large_n_nearfield_accelerations,
+    evaluate_large_n_potential,
+    evaluate_large_n_split_accelerations,
+    evaluate_large_n_state,
+)
 from ._large_n_types import LargeNPreparedState
 from .fused_topology import (
     OVERFLOW_GRAD_LISTS,
@@ -1209,6 +1215,185 @@ class FusedForceProvider:
         )
 
     @on_lane_platform
+    def farfield_accelerations(
+        self,
+        topology: FusedTopology,
+        params: Optional[Union[ForceParams, StepParams]] = None,
+        *,
+        order: str = "input",
+    ) -> Array:
+        """The far-field (L2P-only) self-gravity on ``topology``.
+
+        Evaluates the precomputed local expansions in ``topology`` without
+        running near-field P2P or rebuilding the tree. Uses the exact L2P
+        expression and bijective scatter of :meth:`accelerations`.
+
+        Parameters
+        ----------
+        topology : FusedTopology
+            From :meth:`rebuild` (or :meth:`FusedTopology.from_prepared`).
+        params : Optional[Union[ForceParams, StepParams]]
+            ``G`` and the softening squared (``eps2`` is unused by far-field L2P).
+            ``None`` or the engine's own as Python floats keeps compile-time
+            literals; array ``G`` is traced.
+        order : str
+            ``"input"`` (caller row order) or ``"tree"`` (Morton order).
+
+        Returns
+        -------
+        Array
+            ``[N, 3]`` far-field accelerations in the state's output dtype.
+
+        Raises
+        ------
+        ValueError
+            On an unknown ``order``, or parameters other than the engine's own
+            under ``mac_type='dehnen_error'``.
+        RuntimeError
+            If ``topology`` does not hold a ``LargeNPreparedState``.
+        """
+        force = self.resolve_params(params)
+        if order not in ("input", "tree"):
+            raise ValueError(f"order must be 'input' or 'tree', got {order!r}")
+        prepared = topology.prepared
+        if not isinstance(prepared, LargeNPreparedState):
+            raise RuntimeError(
+                "the fused lane's far-field evaluation needs a LargeNPreparedState, "
+                f"got {type(prepared).__name__}"
+            )
+        return evaluate_large_n_farfield_accelerations(
+            self.engine,
+            prepared,
+            sorted_output=order == "tree",
+            force_params=force,
+        )
+
+    @on_lane_platform
+    def nearfield_accelerations(
+        self,
+        topology: FusedTopology,
+        params: Optional[Union[ForceParams, StepParams]] = None,
+        *,
+        positions: Optional[Array] = None,
+        masses: Optional[Array] = None,
+        order: str = "input",
+    ) -> Array:
+        """The near-field (P2P-only) self-gravity on ``topology``'s frozen pair list.
+
+        When ``positions`` and/or ``masses`` are supplied (in caller input order),
+        they are gathered into ``topology``'s Morton order via
+        ``tree.particle_indices`` and evaluated against ``topology``'s fixed P2P
+        interaction list without rebuilding the tree or recomputing
+        multipole/local expansions. For a symmetric near-field list, the
+        resulting pair potential is strictly conservative and satisfies pairwise
+        antisymmetry ``sum_i m_i a_{i,near} == 0`` to round-off even at drifted
+        micro-step positions.
+
+        Parameters
+        ----------
+        topology : FusedTopology
+            From :meth:`rebuild` (or :meth:`FusedTopology.from_prepared`).
+        params : Optional[Union[ForceParams, StepParams]]
+            ``G`` and the softening squared, as in :meth:`accelerations`.
+        positions : Optional[Array]
+            Optional ``[N, 3]`` updated particle positions in caller input order.
+            ``None`` evaluates at ``topology``'s own positions.
+        masses : Optional[Array]
+            Optional ``[N]`` updated particle masses in caller input order.
+            ``None`` evaluates at ``topology``'s own masses.
+        order : str
+            ``"input"`` (caller row order) or ``"tree"`` (Morton order).
+
+        Returns
+        -------
+        Array
+            ``[N, 3]`` near-field accelerations in the state's output dtype.
+
+        Raises
+        ------
+        ValueError
+            On an unknown ``order``, shape mismatch in ``positions``/``masses``,
+            or parameters other than the engine's own under
+            ``mac_type='dehnen_error'``.
+        RuntimeError
+            If ``topology`` does not hold a ``LargeNPreparedState``.
+        """
+        force = self.resolve_params(params)
+        if order not in ("input", "tree"):
+            raise ValueError(f"order must be 'input' or 'tree', got {order!r}")
+        prepared = topology.prepared
+        if not isinstance(prepared, LargeNPreparedState):
+            raise RuntimeError(
+                "the fused lane's near-field evaluation needs a LargeNPreparedState, "
+                f"got {type(prepared).__name__}"
+            )
+        return evaluate_large_n_nearfield_accelerations(
+            self.engine,
+            prepared,
+            positions=positions,
+            masses=masses,
+            sorted_output=order == "tree",
+            force_params=force,
+            differentiable=False,
+        )
+
+    @on_lane_platform
+    def split_accelerations(
+        self,
+        topology: FusedTopology,
+        params: Optional[Union[ForceParams, StepParams]] = None,
+        *,
+        order: str = "input",
+    ) -> tuple[Array, Array]:
+        """Near-field and far-field accelerations on ``topology`` in one call.
+
+        Evaluates both components without rebuilding the tree or duplicating
+        setup, using the exact P2P, L2P and bijective scatter order of
+        :meth:`accelerations`. When ``input_dtype == working_dtype``,
+        ``a_near + a_far`` is bit-identical to :meth:`accelerations` on CPU; when
+        ``input_dtype`` is wider than ``working_dtype`` (e.g. float64 state over
+        a float32 force), summing in ``input_dtype`` agrees to within 0.5 ULP of
+        ``working_dtype``.
+
+        Parameters
+        ----------
+        topology : FusedTopology
+            From :meth:`rebuild` (or :meth:`FusedTopology.from_prepared`).
+        params : Optional[Union[ForceParams, StepParams]]
+            ``G`` and the softening squared, as in :meth:`accelerations`.
+        order : str
+            ``"input"`` (caller row order) or ``"tree"`` (Morton order).
+
+        Returns
+        -------
+        tuple[Array, Array]
+            ``(a_near, a_far)``, each ``[N, 3]`` in the state's output dtype.
+
+        Raises
+        ------
+        ValueError
+            On an unknown ``order``, or parameters other than the engine's own
+            under ``mac_type='dehnen_error'``.
+        RuntimeError
+            If ``topology`` does not hold a ``LargeNPreparedState``.
+        """
+        force = self.resolve_params(params)
+        if order not in ("input", "tree"):
+            raise ValueError(f"order must be 'input' or 'tree', got {order!r}")
+        prepared = topology.prepared
+        if not isinstance(prepared, LargeNPreparedState):
+            raise RuntimeError(
+                "the fused lane's split evaluation needs a LargeNPreparedState, "
+                f"got {type(prepared).__name__}"
+            )
+        return evaluate_large_n_split_accelerations(
+            self.engine,
+            prepared,
+            sorted_output=order == "tree",
+            force_params=force,
+        )
+
+    @on_lane_platform
     def potential(
         self,
         topology: FusedTopology,
@@ -1746,6 +1931,287 @@ class FusedForceProvider:
                 force_params=force,
                 return_force_scale=bool(force_scale),
                 cross=cross,
+            )
+
+    @on_lane_platform
+    def differentiable_farfield_accelerations(
+        self,
+        topology: FusedTopology,
+        params: Optional[Union[ForceParams, StepParams]] = None,
+        *,
+        positions: Optional[Array] = None,
+        masses: Optional[Array] = None,
+        plan: Optional["LargeNGradPlan"] = None,
+        order: str = "input",
+        cross: Any = None,
+    ) -> Array:
+        """Differentiable far-field (L2P) accelerations on ``topology``.
+
+        Two modes matching the fixed-topology differentiability contract:
+
+        * ``positions is None and masses is None and plan is None``: evaluates
+          L2P on ``topology``'s precomputed local expansions at ``topology``'s
+          own positions, differentiable in ``params`` (``G``) under both reverse
+          and forward AD.
+        * ``positions``, ``masses`` or ``plan`` given: recomputes the full far
+          chain (P2M -> M2M -> M2L -> L2L -> L2P) from live inputs against
+          ``topology``'s frozen far list (``plan`` or :meth:`grad_plan`),
+          differentiable in ``positions``, ``masses`` and ``params`` (``G``).
+          When :meth:`grad_plan` checks list symmetry on device, reverse mode
+          gates the output through :func:`_gradient_gate` and forward mode gates
+          through ``tangent_gate`` against :meth:`capacity_ok` and
+          :meth:`params_overflow`.
+
+        Parameters
+        ----------
+        topology : FusedTopology
+            From :meth:`rebuild` (with ``keep_far_list=True`` when recomputing
+            the far chain) or :meth:`FusedTopology.from_prepared`.
+        params : Optional[Union[ForceParams, StepParams]]
+            ``G`` and the softening squared; array ``G`` is differentiated.
+        positions : Optional[Array]
+            Optional ``[N, 3]`` live positions in caller input order.
+        masses : Optional[Array]
+            Optional ``[N]`` live masses in caller input order.
+        plan : Optional[LargeNGradPlan]
+            Optional frozen gradient plan from :meth:`grad_plan` or
+            ``prepare_large_n_grad_plan``.
+        order : str
+            ``"input"`` (caller row order) or ``"tree"`` (Morton order).
+        cross : Any
+            Optional multi-GPU cross far sources
+            (:class:`~jaccpot.runtime._large_n_grad.LargeNCrossFar`).
+
+        Returns
+        -------
+        Array
+            ``[N, 3]`` far-field accelerations in the state's output dtype.
+
+        Raises
+        ------
+        ValueError
+            On an unknown ``order``, shape mismatch in ``positions``/``masses``,
+            or disallowed ``params`` under ``mac_type='dehnen_error'``.
+        RuntimeError
+            If ``topology`` does not hold a ``LargeNPreparedState``, or if live
+            recomputation is requested without a retained far list.
+        """
+        from ._large_n_grad import (
+            evaluate_large_n_state_at_positions_and_masses_sorted,
+            large_n_farfield_l2p_at,
+            prepare_large_n_grad_plan,
+        )
+        from ._large_n_pipeline import _scatter_sorted_to_input
+        from .dtypes import INDEX_DTYPE
+        from .grad_options import (
+            forward_mode_enabled,
+            grad_option_overrides,
+            resolve_grad_options,
+        )
+
+        force = self.resolve_params(params)
+        if order not in ("input", "tree"):
+            raise ValueError(f"order must be 'input' or 'tree', got {order!r}")
+        prepared = topology.prepared
+        if not isinstance(prepared, LargeNPreparedState):
+            raise RuntimeError(
+                "the differentiable fused far-field force needs a "
+                f"LargeNPreparedState, got {type(prepared).__name__}"
+            )
+        output_dtype = (
+            prepared.input_dtype
+            if jnp.issubdtype(prepared.input_dtype, jnp.floating)
+            else prepared.working_dtype
+        )
+        options = resolve_grad_options(
+            None,
+            num_particles=int(prepared.positions_sorted.shape[0]),
+            supports_fast_lane=False,
+        )
+        with grad_option_overrides(options):
+            if positions is None and masses is None and plan is None:
+                g_far = float(self.engine.G) if force is None else force.G
+                far_sorted = -g_far * large_n_farfield_l2p_at(
+                    prepared, prepared.local_data, prepared.positions_sorted
+                )
+                if order == "tree":
+                    return jnp.asarray(far_sorted).astype(output_dtype)
+                return _scatter_sorted_to_input(far_sorted, prepared, output_dtype)
+
+            symmetric = None
+            if plan is not None:
+                grad_plan = plan
+            elif self.grad_statics is not None:
+                grad_plan, symmetric = self.grad_plan(topology)
+            else:
+                grad_plan = prepare_large_n_grad_plan(self.engine, prepared)
+
+            perm = jnp.asarray(prepared.tree.particle_indices, dtype=INDEX_DTYPE)
+            if positions is None:
+                positions_sorted = prepared.positions_sorted
+            else:
+                positions_arr = jnp.asarray(positions)
+                if positions_arr.shape != prepared.positions_sorted.shape:
+                    raise ValueError(
+                        "positions must have shape "
+                        f"{tuple(prepared.positions_sorted.shape)}, "
+                        f"got {tuple(positions_arr.shape)}"
+                    )
+                positions_sorted = jnp.asarray(
+                    positions_arr, dtype=prepared.working_dtype
+                )[perm]
+
+            if masses is None:
+                masses_sorted = prepared.masses_sorted
+            else:
+                masses_arr = jnp.asarray(masses)
+                if masses_arr.shape != prepared.masses_sorted.shape:
+                    raise ValueError(
+                        "masses must have shape "
+                        f"{tuple(prepared.masses_sorted.shape)}, "
+                        f"got {tuple(masses_arr.shape)}"
+                    )
+                masses_sorted = jnp.asarray(masses_arr, dtype=prepared.working_dtype)[
+                    perm
+                ]
+
+            far_sorted = evaluate_large_n_state_at_positions_and_masses_sorted(
+                self.engine,
+                prepared,
+                positions_sorted,
+                masses_sorted,
+                plan=grad_plan,
+                include_near=False,
+                include_far=True,
+                force_params=force,
+                cross=cross,
+            )
+            acc = (
+                jnp.asarray(far_sorted).astype(output_dtype)
+                if order == "tree"
+                else _scatter_sorted_to_input(far_sorted, prepared, output_dtype)
+            )
+            if symmetric is not None:
+                if forward_mode_enabled():
+                    from ._forward_seams import tangent_gate
+
+                    ok = self.capacity_ok(topology) & (
+                        self.params_overflow(params) == 0
+                    )
+                    acc = tangent_gate(acc, ok)
+                else:
+                    acc = _gradient_gate(acc, symmetric)
+            return acc
+
+    @on_lane_platform
+    def differentiable_nearfield_accelerations(
+        self,
+        topology: FusedTopology,
+        params: Optional[Union[ForceParams, StepParams]] = None,
+        *,
+        positions: Optional[Array] = None,
+        masses: Optional[Array] = None,
+        order: str = "input",
+    ) -> Array:
+        """Differentiable near-field (P2P-only) accelerations on ``topology``.
+
+        Evaluates ``topology``'s frozen P2P pair list at live ``positions``,
+        ``masses`` and ``params`` (``G``, ``eps2``), differentiable under
+        ``jax.grad``, ``jax.vjp`` and ``jax.jvp`` (with ``ad_mode='forward'`` on
+        the Pallas lane, and directly on the pure-JAX lane).
+
+        On the Pallas lane, reverse mode validates the differentiable layout,
+        checks near-list symmetry on device and gates through
+        :func:`_gradient_gate` so an asymmetric list produces NaN cotangents
+        rather than a plausible wrong gradient; forward mode gates through
+        ``tangent_gate`` against :meth:`capacity_ok` and
+        :meth:`params_overflow`.
+
+        Parameters
+        ----------
+        topology : FusedTopology
+            From :meth:`rebuild` (or :meth:`FusedTopology.from_prepared`).
+        params : Optional[Union[ForceParams, StepParams]]
+            ``G`` and the softening squared; array leaves are differentiated.
+        positions : Optional[Array]
+            Optional ``[N, 3]`` live particle positions in caller input order.
+            ``None`` evaluates at ``topology``'s own positions.
+        masses : Optional[Array]
+            Optional ``[N]`` live particle masses in caller input order.
+            ``None`` evaluates at ``topology``'s own masses.
+        order : str
+            ``"input"`` (caller row order) or ``"tree"`` (Morton order).
+
+        Returns
+        -------
+        Array
+            ``[N, 3]`` near-field accelerations in the state's output dtype.
+
+        Raises
+        ------
+        ValueError
+            On an unknown ``order``, shape mismatch in ``positions``/``masses``,
+            or disallowed ``params`` under ``mac_type='dehnen_error'``.
+        RuntimeError
+            If ``topology`` does not hold a ``LargeNPreparedState``, or on the
+            Pallas lane if the state's near-field layout is not differentiable.
+        """
+        from ._large_n_grad import (
+            _near_list_symmetric_on_device,
+            _require_differentiable_layout,
+        )
+        from .grad_options import (
+            forward_mode_enabled,
+            grad_option_overrides,
+            resolve_grad_options,
+        )
+
+        force = self.resolve_params(params)
+        if order not in ("input", "tree"):
+            raise ValueError(f"order must be 'input' or 'tree', got {order!r}")
+        prepared = topology.prepared
+        if not isinstance(prepared, LargeNPreparedState):
+            raise RuntimeError(
+                "the differentiable fused near-field force needs a "
+                f"LargeNPreparedState, got {type(prepared).__name__}"
+            )
+        options = resolve_grad_options(
+            None,
+            num_particles=int(prepared.positions_sorted.shape[0]),
+            supports_fast_lane=False,
+        )
+        use_pallas = bool(getattr(self.engine, "use_pallas", False))
+        with grad_option_overrides(options):
+            if use_pallas:
+                _require_differentiable_layout(prepared)
+                acc = evaluate_large_n_nearfield_accelerations(
+                    self.engine,
+                    prepared,
+                    positions=positions,
+                    masses=masses,
+                    sorted_output=order == "tree",
+                    force_params=force,
+                    differentiable=True,
+                )
+                if forward_mode_enabled():
+                    from ._forward_seams import tangent_gate
+
+                    ok = self.capacity_ok(topology) & (
+                        self.params_overflow(params) == 0
+                    )
+                    acc = tangent_gate(acc, ok)
+                elif prepared.neighbor_list is not None:
+                    symmetric = _near_list_symmetric_on_device(prepared.neighbor_list)
+                    acc = _gradient_gate(acc, symmetric)
+                return acc
+            return evaluate_large_n_nearfield_accelerations(
+                self.engine,
+                prepared,
+                positions=positions,
+                masses=masses,
+                sorted_output=order == "tree",
+                force_params=force,
+                differentiable=False,
             )
 
     @on_lane_platform

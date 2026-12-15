@@ -159,6 +159,11 @@ scan, as `strict_run_v2` does.
 |---|---|
 | `prov.rebuild(pos, m, *, force_scale=None, bounds=None, num_valid=None, cross_hook=None, keep_far_list=False)` | a `FusedTopology` (`fresh=True`); `keep_far_list=True` keeps the walk's far list in it (the gradient plan's) |
 | `prov.accelerations(topology, params=None, *, order="input", force_scale=False)` | `[N, 3]` accelerations in the state's input dtype, or `(acc, f_b)`. `order="tree"` keeps the topology's Morton order (row `j` is particle `tree.particle_indices[j]`, no gather back). |
+| `prov.farfield_accelerations(topology, params=None, *, order="input")` | `[N, 3]` far-field (L2P-only) accelerations on `topology` |
+| `prov.nearfield_accelerations(topology, params=None, *, positions=None, masses=None, order="input")` | `[N, 3]` near-field (P2P-only) accelerations on `topology`'s fixed pair list, optionally at updated micro-step `positions` and `masses` |
+| `prov.split_accelerations(topology, params=None, *, order="input")` | `(a_near, a_far)` in one call without double work (`a_near + a_far == accelerations` when `input_dtype == working_dtype`) |
+| `prov.differentiable_farfield_accelerations(topology, params=None, *, positions=None, masses=None, plan=None, order="input", cross=None)` | differentiable far-field accelerations (L2P-only in `params`, or full far chain P2M..L2P when live `positions`/`masses`/`plan` are supplied) |
+| `prov.differentiable_nearfield_accelerations(topology, params=None, *, positions=None, masses=None, order="input")` | differentiable near-field accelerations on `topology`'s fixed P2P pair list at live `positions`, `masses` and `params` |
 | `prov.capacity_ok(topology)` | the step's boolean verdict, as the scan folds it; equal to `overflow_ok(topology.overflow_bits())` |
 | `prov.step(pos, m, params=None, aux=None)` | `(acc, (f_b, bits, needs))` |
 | `prov.differentiable_step(pos, m, params=None, aux=None)` | `step`'s outputs, differentiable in `pos`, `m` and array `params` (below) |

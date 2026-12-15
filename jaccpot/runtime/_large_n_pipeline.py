@@ -51,7 +51,10 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only, no runtime import
 
 __all__ = [
     "can_use_large_n_prepare_path",
+    "evaluate_large_n_farfield_accelerations",
+    "evaluate_large_n_nearfield_accelerations",
     "evaluate_large_n_potential",
+    "evaluate_large_n_split_accelerations",
     "evaluate_large_n_state",
     "prepare_large_n_state",
     "record_fused_nearfield_caps",
@@ -2757,6 +2760,494 @@ def evaluate_large_n_potential(
     if compiled is not None:
         return compiled(*args)
     return _fastlane_potential_body(*args)
+
+
+def _resolve_split_eval_state(
+    state: Union[LargeNPreparedState, LargeNCompiledState],
+) -> tuple[LargeNPreparedState, int, int, Any]:
+    """Validate and unpack a radix fast-lane state for near/far split evaluation.
+
+    Parameters
+    ----------
+    state : Union[LargeNPreparedState, LargeNCompiledState]
+        Prepared or compiled large-N state on the radix fast lane.
+
+    Returns
+    -------
+    tuple[LargeNPreparedState, int, int, Any]
+        ``(state_prepared, max_leaf_size, local_order, output_dtype)``.
+
+    Raises
+    ------
+    RuntimeError
+        If the state is not on the radix fast lane or carries no payload.
+    """
+    state_prepared = large_n_as_prepared_state(state)
+    if not bool(getattr(state_prepared, "radix_fast_lane", False)) or (
+        getattr(state_prepared, "radix_fast_payload", None) is None
+    ):
+        raise RuntimeError(
+            "split near/far evaluation needs a radix fast-lane state with its payload "
+            "(the large_n_gpu radix profile)"
+        )
+    if isinstance(state, LargeNCompiledState):
+        max_leaf_size = int(state.max_leaf_size)
+        local_order = int(state.local_order)
+    else:
+        max_leaf_size = int(state_prepared.max_leaf_size)
+        local_order = int(
+            getattr(
+                state_prepared,
+                "local_order",
+                getattr(state_prepared.local_data, "order", 0),
+            )
+        )
+    if jnp.issubdtype(state_prepared.input_dtype, jnp.floating):
+        output_dtype = state_prepared.input_dtype
+    else:
+        output_dtype = state_prepared.working_dtype
+    return state_prepared, max_leaf_size, local_order, output_dtype
+
+
+def _scatter_sorted_to_input(
+    values_sorted: Array,
+    state_in: LargeNPreparedState,
+    output_dtype: Any,
+) -> Array:
+    """Scatter a sorted per-particle array back to input order.
+
+    Uses the exact bijective scatter permutation ``state_in.tree.particle_indices``
+    of :func:`evaluate_large_n_state` so split near/far outputs match the combined
+    evaluation order.
+
+    Parameters
+    ----------
+    values_sorted : Array
+        Per-particle values in Morton (tree) order.
+    state_in : LargeNPreparedState
+        Prepared state supplying ``tree.particle_indices``.
+    output_dtype : Any
+        Floating dtype of the returned array.
+
+    Returns
+    -------
+    Array
+        Per-particle values in caller input order with ``output_dtype``.
+    """
+    perm = jnp.asarray(state_in.tree.particle_indices, dtype=INDEX_DTYPE)
+    return (
+        jnp.zeros(values_sorted.shape, output_dtype)
+        .at[perm]
+        .set(
+            jnp.asarray(values_sorted).astype(output_dtype),
+            unique_indices=True,
+            mode="promise_in_bounds",
+        )
+    )
+
+
+def _force_params_cache_key(fmm: Any, force_params: Any) -> tuple:
+    """Build the cache-key fragment for optional traced or static force parameters.
+
+    Parameters
+    ----------
+    fmm : Any
+        Engine supplying default ``G`` and ``softening``.
+    force_params : Any
+        Optional :class:`~jaccpot.runtime.fused_topology.ForceParams`.
+
+    Returns
+    -------
+    tuple
+        Hashable cache-key fragment.
+    """
+    if force_params is None:
+        return (float(getattr(fmm, "G")), float(getattr(fmm, "softening")))
+    return (
+        jax.tree_util.tree_structure(force_params),
+        tuple(
+            (jnp.shape(x), jnp.result_type(x).name)
+            for x in jax.tree_util.tree_leaves(force_params)
+        ),
+    )
+
+
+def _eval_farfield_l2p_sorted(
+    state_in: LargeNPreparedState,
+    g_far: Any,
+    *,
+    local_order: int,
+    max_leaf_size: int,
+    l2p_layout: str,
+    l2p_chunk: int,
+    l2p_kernel: str,
+) -> Array:
+    """Evaluate far-field L2P accelerations in Morton order without altering float order.
+
+    Matches the L2P branch of :func:`evaluate_large_n_state` expression for expression.
+
+    Parameters
+    ----------
+    state_in : LargeNPreparedState
+        Prepared state carrying precomputed ``local_data`` and ``positions_sorted``.
+    g_far : Any
+        Gravitational constant ``G`` (Python float literal or traced scalar).
+    local_order : int
+        Local expansion order ``p``. Static under ``jit``.
+    max_leaf_size : int
+        Leaf capacity used by the leaf-layout L2P kernel. Static under ``jit``.
+    l2p_layout : str
+        ``"particle"`` or ``"leaf"`` from :func:`resolve_large_n_l2p`.
+    l2p_chunk : int
+        Particle chunk width for the particle-major XLA L2P kernel.
+    l2p_kernel : str
+        L2P kernel selector from :func:`resolve_large_n_l2p`.
+
+    Returns
+    -------
+    Array
+        ``[N, 3]`` far-field accelerations in Morton order and working dtype.
+    """
+    from .kernels.core import (
+        _evaluate_local_expansions_for_particles,
+        _evaluate_local_expansions_particle_major,
+    )
+
+    leaf_nodes = jnp.asarray(state_in.neighbor_list.leaf_indices, dtype=INDEX_DTYPE)
+    node_ranges = jnp.asarray(state_in.tree.node_ranges, dtype=INDEX_DTYPE)
+    if l2p_layout == "particle":
+        far_grad = _evaluate_local_expansions_particle_major(
+            state_in.local_data,
+            state_in.positions_sorted,
+            leaf_nodes=leaf_nodes,
+            node_ranges=node_ranges,
+            order=local_order,
+            chunk=l2p_chunk,
+            kernel=l2p_kernel,
+        )
+        return -g_far * far_grad
+    far_grad, _, _ = _evaluate_local_expansions_for_particles(
+        state_in.local_data,
+        state_in.positions_sorted,
+        leaf_nodes=leaf_nodes,
+        node_ranges=node_ranges,
+        max_leaf_size=max_leaf_size,
+        order=local_order,
+        expansion_basis="solidfmm",
+        return_potential=False,
+        max_acc_derivative_order=0,
+    )
+    return -g_far * far_grad
+
+
+def evaluate_large_n_farfield_accelerations(
+    fmm: "FMMEngine",
+    state: Union[LargeNPreparedState, LargeNCompiledState],
+    *,
+    sorted_output: bool = False,
+    force_params: Any = None,
+) -> Array:
+    """Evaluate far-field (L2P-only) accelerations on a radix fast-lane state.
+
+    Executes the exact L2P expression and bijective scatter of
+    :func:`evaluate_large_n_state` without running near-field P2P.
+
+    Parameters
+    ----------
+    fmm : FMMEngine
+        The engine, typed loosely to avoid the import cycle.
+    state : Union[LargeNPreparedState, LargeNCompiledState]
+        Prepared or compiled large-N state on the radix fast lane.
+    sorted_output : bool
+        Return accelerations in Morton (tree) order instead of caller input order.
+    force_params : Any
+        Optional :class:`~jaccpot.runtime.fused_topology.ForceParams` overriding
+        ``G`` (and ``eps2``, unused by far-field L2P). ``None`` takes the engine's.
+
+    Returns
+    -------
+    Array
+        ``[N, 3]`` far-field accelerations in the state's output dtype.
+    """
+    state_prepared, max_leaf_size, local_order, output_dtype = (
+        _resolve_split_eval_state(state)
+    )
+    l2p_layout, l2p_chunk, l2p_kernel = resolve_large_n_l2p()
+    keep_sorted = bool(sorted_output)
+
+    def _far_body(state_in: Any, params_in: Any = None) -> Array:
+        g_far = float(getattr(fmm, "G")) if params_in is None else params_in.G
+        far_acc = _eval_farfield_l2p_sorted(
+            state_in,
+            g_far,
+            local_order=local_order,
+            max_leaf_size=max_leaf_size,
+            l2p_layout=l2p_layout,
+            l2p_chunk=l2p_chunk,
+            l2p_kernel=l2p_kernel,
+        )
+        if keep_sorted:
+            return jnp.asarray(far_acc).astype(output_dtype)
+        return _scatter_sorted_to_input(far_acc, state_in, output_dtype)
+
+    params_key = _force_params_cache_key(fmm, force_params)
+    compiled = _large_n_fastlane_eval_fn(
+        fmm,
+        state_prepared if force_params is None else (state_prepared, force_params),
+        body=_far_body,
+        cache_key=(
+            "fastlane_farfield_accel",
+            int(max_leaf_size),
+            int(local_order),
+            jnp.dtype(output_dtype).name,
+            *params_key,
+            bool(getattr(fmm, "use_pallas", False)),
+            l2p_layout,
+            int(l2p_chunk),
+            l2p_kernel,
+            keep_sorted,
+        ),
+    )
+    args = (state_prepared,) if force_params is None else (state_prepared, force_params)
+    if compiled is not None:
+        return compiled(*args)
+    return _far_body(*args)
+
+
+def evaluate_large_n_nearfield_accelerations(
+    fmm: "FMMEngine",
+    state: Union[LargeNPreparedState, LargeNCompiledState],
+    *,
+    positions: Optional[Array] = None,
+    masses: Optional[Array] = None,
+    sorted_output: bool = False,
+    force_params: Any = None,
+    differentiable: bool = False,
+) -> Array:
+    """Evaluate near-field (P2P-only) accelerations on a frozen fast-lane topology.
+
+    When ``positions`` and/or ``masses`` are supplied (in caller input order),
+    they are gathered into ``state``'s Morton order via ``tree.particle_indices``
+    and evaluated against ``state``'s fixed P2P interaction list without
+    rebuilding the tree or recomputing multipole/local expansions.
+
+    Parameters
+    ----------
+    fmm : FMMEngine
+        The engine, typed loosely to avoid the import cycle.
+    state : Union[LargeNPreparedState, LargeNCompiledState]
+        Prepared or compiled large-N state on the radix fast lane.
+    positions : Optional[Array]
+        Optional ``[N, 3]`` particle positions in caller input order. ``None``
+        evaluates at ``state.positions_sorted``.
+    masses : Optional[Array]
+        Optional ``[N]`` particle masses in caller input order. ``None``
+        evaluates at ``state.masses_sorted``.
+    sorted_output : bool
+        Return accelerations in Morton (tree) order instead of caller input order.
+    force_params : Any
+        Optional :class:`~jaccpot.runtime.fused_topology.ForceParams` overriding
+        ``G`` and ``eps2``. ``None`` takes the engine's.
+    differentiable : bool
+        Route Pallas near-field kernels through their autodiff rules so
+        ``jax.grad`` / ``jax.vjp`` / ``jax.jvp`` work on the Pallas lane.
+
+    Returns
+    -------
+    Array
+        ``[N, 3]`` near-field accelerations in the state's output dtype.
+
+    Raises
+    ------
+    ValueError
+        If ``positions`` or ``masses`` does not match the state's particle shape.
+    """
+    state_prepared, max_leaf_size, _, output_dtype = _resolve_split_eval_state(state)
+    positions_arr = None if positions is None else jnp.asarray(positions)
+    masses_arr = None if masses is None else jnp.asarray(masses)
+    if (
+        positions_arr is not None
+        and positions_arr.shape != state_prepared.positions_sorted.shape
+    ):
+        raise ValueError(
+            "positions must have shape "
+            f"{tuple(state_prepared.positions_sorted.shape)}, "
+            f"got {tuple(positions_arr.shape)}"
+        )
+    if (
+        masses_arr is not None
+        and masses_arr.shape != state_prepared.masses_sorted.shape
+    ):
+        raise ValueError(
+            "masses must have shape "
+            f"{tuple(state_prepared.masses_sorted.shape)}, "
+            f"got {tuple(masses_arr.shape)}"
+        )
+
+    keep_sorted = bool(sorted_output)
+    want_diff = bool(differentiable)
+
+    def _near_body(
+        state_in: Any,
+        pos_in: Any = None,
+        masses_in: Any = None,
+        params_in: Any = None,
+    ) -> Array:
+        near_kw = (
+            {}
+            if params_in is None
+            else {"G": params_in.G, "softening_sq": params_in.eps2}
+        )
+        perm = jnp.asarray(state_in.tree.particle_indices, dtype=INDEX_DTYPE)
+        pos_sorted = (
+            None
+            if pos_in is None
+            else jnp.asarray(pos_in, dtype=state_in.working_dtype)[perm]
+        )
+        m_sorted = (
+            None
+            if masses_in is None
+            else jnp.asarray(masses_in, dtype=state_in.working_dtype)[perm]
+        )
+        near_acc = evaluate_large_n_nearfield_fast_lane(
+            fmm,
+            state_in,
+            return_potential=False,
+            positions_sorted=pos_sorted,
+            masses_sorted=m_sorted,
+            differentiable=want_diff,
+            **near_kw,
+        )
+        if keep_sorted:
+            return jnp.asarray(near_acc).astype(output_dtype)
+        return _scatter_sorted_to_input(near_acc, state_in, output_dtype)
+
+    if want_diff:
+        return _near_body(state_prepared, positions_arr, masses_arr, force_params)
+
+    params_key = _force_params_cache_key(fmm, force_params)
+    eval_args: tuple[Any, ...] = (
+        state_prepared,
+        positions_arr,
+        masses_arr,
+        force_params,
+    )
+    compiled = _large_n_fastlane_eval_fn(
+        fmm,
+        eval_args,
+        body=_near_body,
+        cache_key=(
+            "fastlane_nearfield_accel",
+            int(max_leaf_size),
+            jnp.dtype(output_dtype).name,
+            positions_arr is not None,
+            masses_arr is not None,
+            *params_key,
+            str(getattr(fmm, "softening_kernel", "plummer")),
+            bool(getattr(fmm, "use_pallas", False)),
+            keep_sorted,
+        ),
+    )
+    if compiled is not None:
+        return compiled(*eval_args)
+    return _near_body(*eval_args)
+
+
+def evaluate_large_n_split_accelerations(
+    fmm: "FMMEngine",
+    state: Union[LargeNPreparedState, LargeNCompiledState],
+    *,
+    sorted_output: bool = False,
+    force_params: Any = None,
+) -> tuple[Array, Array]:
+    """Evaluate near-field and far-field accelerations separately in one call.
+
+    Computes ``(a_near, a_far)`` using the exact same P2P and L2P expressions and
+    bijective scatter as :func:`evaluate_large_n_state`, without rebuilding the
+    tree or running duplicate index setup. When ``state.input_dtype`` equals
+    ``state.working_dtype``, ``a_near + a_far`` is bit-identical to
+    :func:`evaluate_large_n_state` on CPU; when ``input_dtype`` is wider (e.g.
+    float64 state over a float32 force), summing in ``input_dtype`` agrees to
+    within 0.5 ULP of ``working_dtype``.
+
+    Parameters
+    ----------
+    fmm : FMMEngine
+        The engine, typed loosely to avoid the import cycle.
+    state : Union[LargeNPreparedState, LargeNCompiledState]
+        Prepared or compiled large-N state on the radix fast lane.
+    sorted_output : bool
+        Return both arrays in Morton (tree) order instead of caller input order.
+    force_params : Any
+        Optional :class:`~jaccpot.runtime.fused_topology.ForceParams` overriding
+        ``G`` and ``eps2``. ``None`` takes the engine's.
+
+    Returns
+    -------
+    tuple[Array, Array]
+        ``(a_near, a_far)``, each ``[N, 3]`` in the state's output dtype.
+    """
+    state_prepared, max_leaf_size, local_order, output_dtype = (
+        _resolve_split_eval_state(state)
+    )
+    l2p_layout, l2p_chunk, l2p_kernel = resolve_large_n_l2p()
+    keep_sorted = bool(sorted_output)
+
+    def _split_body(state_in: Any, params_in: Any = None) -> tuple[Array, Array]:
+        g_far = float(getattr(fmm, "G")) if params_in is None else params_in.G
+        near_kw = (
+            {}
+            if params_in is None
+            else {"G": params_in.G, "softening_sq": params_in.eps2}
+        )
+        near_acc = evaluate_large_n_nearfield_fast_lane(
+            fmm,
+            state_in,
+            return_potential=False,
+            **near_kw,
+        )
+        far_acc = _eval_farfield_l2p_sorted(
+            state_in,
+            g_far,
+            local_order=local_order,
+            max_leaf_size=max_leaf_size,
+            l2p_layout=l2p_layout,
+            l2p_chunk=l2p_chunk,
+            l2p_kernel=l2p_kernel,
+        )
+        if keep_sorted:
+            return (
+                jnp.asarray(near_acc).astype(output_dtype),
+                jnp.asarray(far_acc).astype(output_dtype),
+            )
+        return (
+            _scatter_sorted_to_input(near_acc, state_in, output_dtype),
+            _scatter_sorted_to_input(far_acc, state_in, output_dtype),
+        )
+
+    params_key = _force_params_cache_key(fmm, force_params)
+    compiled = _large_n_fastlane_eval_fn(
+        fmm,
+        state_prepared if force_params is None else (state_prepared, force_params),
+        body=_split_body,
+        cache_key=(
+            "fastlane_split_accel",
+            int(max_leaf_size),
+            int(local_order),
+            jnp.dtype(output_dtype).name,
+            *params_key,
+            str(getattr(fmm, "softening_kernel", "plummer")),
+            bool(getattr(fmm, "use_pallas", False)),
+            l2p_layout,
+            int(l2p_chunk),
+            l2p_kernel,
+            keep_sorted,
+        ),
+    )
+    args = (state_prepared,) if force_params is None else (state_prepared, force_params)
+    if compiled is not None:
+        return compiled(*args)
+    return _split_body(*args)
 
 
 def _record_large_n_decline(fmm: Any, reason: str) -> None:
