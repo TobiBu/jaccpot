@@ -167,6 +167,7 @@ scan, as `strict_run_v2` does.
 | `prov.capacity_ok(topology)` | the step's boolean verdict, as the scan folds it; equal to `overflow_ok(topology.overflow_bits())` |
 | `prov.step(pos, m, params=None, aux=None)` | `(acc, (f_b, bits, needs))` |
 | `prov.differentiable_step(pos, m, params=None, aux=None)` | `step`'s outputs, differentiable in `pos`, `m` and array `params` (below) |
+| `prov.respa_rollout(pos, vel, m, dt, num_steps, *, fast_substeps=1, differentiable=False, ...)` | 2nd-order symplectic near/far FMM r-RESPA rollout returning `RolloutResult(pos, vel, acc, (f_b, bits, needs))` |
 
 Under `mac_type="dehnen_error"` each rebuild takes eq (16a)'s thresholds from the
 previous evaluation's f_b, so `rebuild` needs `force_scale` and the first `step` needs

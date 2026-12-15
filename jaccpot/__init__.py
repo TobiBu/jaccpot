@@ -24,7 +24,11 @@ from .odisseo import OdisseoFMMCoupler
 from .production import GalaxySettings, ProductionRunner, SegmentConfig
 from .runtime.fused_provider import FusedForceProvider
 from .runtime.fused_topology import ForceParams
-from .runtime.grad_rollout import RolloutResult, differentiable_rollout
+from .runtime.grad_rollout import (
+    RolloutResult,
+    differentiable_respa_rollout,
+    differentiable_rollout,
+)
 from .solver import FastMultipoleMethod
 
 __all__ = [
@@ -48,6 +52,7 @@ __all__ = [
     "SegmentConfig",
     "TraversalOverrides",
     "TreeConfig",
+    "differentiable_respa_rollout",
     "differentiable_rollout",
     "direct_sum_gravitational_acceleration",
 ]

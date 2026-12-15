@@ -92,6 +92,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     # deferred, as ``fmm_evaluate`` defers it: the gradient lane's modules stay out
     # of the forward lane's import graph
     from ._large_n_grad import LargeNGradPlan, LargeNGradStatics
+    from .grad_rollout import RolloutResult
     from .target_back_reaction import BackReactionPlan, SourceGroups
     from .target_points import TargetField, TargetPlan
 
@@ -2349,6 +2350,114 @@ class FusedForceProvider:
         acc = tangent_gate(acc, overflow_ok(bits))
         bits, needs = _fold_verdict(bits, topology.needs(), bits_in, needs_in)
         return acc, (f_b, bits, needs)
+
+    @on_lane_platform
+    def respa_rollout(
+        self,
+        positions: Array,
+        velocities: Array,
+        masses: Array,
+        dt: Union[float, Array],
+        num_steps: int,
+        *,
+        fast_substeps: int = 1,
+        differentiable: bool = False,
+        external_fn: Optional[Callable[..., Array]] = None,
+        external_args: Any = None,
+        params: Optional[Union[ForceParams, StepParams]] = None,
+        aux: Any = None,
+        checkpoint: Optional[str] = "step",
+        inner_steps: Optional[int] = None,
+        ad_mode: Optional[str] = None,
+        drift_order: str = "summed",
+    ) -> "RolloutResult":
+        """Pure N-body near/far FMM r-RESPA rollout over this provider.
+
+        Each macro-step ``dt`` rebuilds the tree once and applies far-field L2P
+        half-kicks while sub-stepping near-field P2P (optionally summed with
+        ``external_fn``) ``fast_substeps`` times at ``dt / fast_substeps`` on
+        the frozen P2P interaction list. Strips the internal topology from the
+        returned aux so ``result.aux`` has the standard ``(f_b, bits, needs)``
+        layout for :func:`~jaccpot.runtime.grad_rollout.rollout_ok` and
+        :func:`~jaccpot.runtime.grad_rollout.check_rollout`.
+
+        Parameters
+        ----------
+        positions : Array
+            ``[N, 3]`` start positions.
+        velocities : Array
+            ``[N, 3]`` start velocities, same dtype.
+        masses : Array
+            ``[N]`` particle masses.
+        dt : Union[float, Array]
+            Outer macro-step size.
+        num_steps : int
+            Number of outer macro-steps, ``>= 1``. Static under ``jit``.
+        fast_substeps : int
+            Inner fast velocity-Verlet micro-steps ``K >= 1`` per macro-step.
+            Static under ``jit``.
+        differentiable : bool
+            Differentiate through both far-field and near-field evaluations
+            (requires :meth:`with_grad_plan` / ``prepare(..., differentiable=True)``).
+        external_fn : Optional[Callable[..., Array]]
+            Optional fast external field summed with near-field P2P inside the
+            inner micro-step scan.
+        external_args : Any
+            Parameters of ``external_fn`` (pytree; arrays differentiable).
+        params : Optional[Union[ForceParams, StepParams]]
+            Force parameters forwarded to both far-field and near-field calls.
+        aux : Any
+            Optional initial ``(f_b, bits, needs)`` aux seed (e.g. for
+            ``mac_type='dehnen_error'``).
+        checkpoint : Optional[str]
+            ``None``, ``"step"`` (default), ``"nested"``, or ``"offload"``.
+        inner_steps : Optional[int]
+            Segment length for ``checkpoint="nested"`` or ``"offload"``.
+        ad_mode : Optional[str]
+            ``"reverse"``, ``"forward"``, or ``None``.
+        drift_order : str
+            Drift/kick evaluation order (:data:`~jaccpot.runtime.fmm_state.DRIFT_ORDERS`).
+
+        Returns
+        -------
+        RolloutResult
+            ``(positions, velocities, total_acceleration, (f_b, bits, needs))``
+            after ``num_steps`` macro-steps.
+        """
+        from .grad_rollout import (
+            RolloutResult,
+            differentiable_respa_rollout,
+            make_near_far_respa_fns,
+        )
+
+        slow_fn, fast_fn = make_near_far_respa_fns(
+            self, differentiable=bool(differentiable)
+        )
+        result = differentiable_respa_rollout(
+            slow_fn,
+            positions,
+            velocities,
+            masses,
+            dt,
+            num_steps,
+            fast_substeps=fast_substeps,
+            external_fn=external_fn,
+            external_args=external_args,
+            fast_step_fn=fast_fn,
+            params=params,
+            aux=aux,
+            checkpoint=checkpoint,
+            inner_steps=inner_steps,
+            ad_mode=ad_mode,
+            drift_order=drift_order,
+            recompute_fast_on_slow_step=True,
+        )
+        return RolloutResult(
+            result.positions,
+            result.velocities,
+            result.acceleration,
+            result.aux[:3],
+        )
 
     # ----------------------------------------------------------------------
     # Helpers.

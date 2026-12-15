@@ -42,6 +42,7 @@ EXPECTED_ALL = {
     "SegmentConfig",
     "TraversalOverrides",
     "TreeConfig",
+    "differentiable_respa_rollout",
     "differentiable_rollout",
     "direct_sum_gravitational_acceleration",
 }
@@ -144,6 +145,7 @@ def test_export_kinds() -> None:
     # Callable (function).
     assert callable(jaccpot.direct_sum_gravitational_acceleration)
     assert callable(jaccpot.differentiable_rollout)
+    assert callable(jaccpot.differentiable_respa_rollout)
 
 
 def test_public_class_is_the_solver_facade() -> None:

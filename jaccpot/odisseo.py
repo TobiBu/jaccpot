@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Tuple, Union
+from typing import Any, Callable, Optional, Tuple, Union
 
 import jax.numpy as jnp
 from jaxtyping import Array, Float, Int
@@ -11,6 +11,7 @@ from jaxtyping import Array, Float, Int
 from .config import GradConfig
 from .runtime._fmm_impl import PreparedStateLike
 from .runtime.fmm_caches import _contains_tracer
+from .runtime.grad_rollout import RolloutResult, differentiable_respa_rollout
 from .solver import FastMultipoleMethod
 
 
@@ -285,6 +286,141 @@ class OdisseoFMMCoupler:
             prepared_state,
             target_indices=active_indices,
             return_potential=return_potential,
+        )
+
+    def respa_rollout(
+        self: "OdisseoFMMCoupler",
+        state: Float[Array, "n 2 3"],
+        masses: Optional[Float[Array, "n"]] = None,
+        *,
+        dt: Union[float, Array],
+        num_steps: int,
+        fast_substeps: int = 1,
+        external_fn: Optional[Callable[..., Array]] = None,
+        external_args: Any = None,
+        bounds: Optional[Tuple[Float[Array, "3"], Float[Array, "3"]]] = None,
+        rebuild_sources: bool = False,
+        grad_config: Optional[GradConfig] = None,
+        checkpoint: Optional[str] = "step",
+        inner_steps: Optional[int] = None,
+        ad_mode: Optional[str] = None,
+        drift_order: str = "summed",
+    ) -> RolloutResult:
+        """Drive :func:`~jaccpot.runtime.grad_rollout.differentiable_respa_rollout`
+        over the coupler's cached ``_prepared_state``.
+
+        Sub-steps ``external_fn`` (e.g. an analytic Milky Way potential from
+        ``odisseo`` or ``galax``) ``fast_substeps`` times per macro-step ``dt``
+        while evaluating FMM self-gravity on the cached fixed topology via
+        :meth:`~jaccpot.FastMultipoleMethod.differentiable_accelerations`,
+        keeping ``_prepared_state`` cached across runs.
+
+        Parameters
+        ----------
+        state : Float[Array, 'n 2 3']
+            ODISSEO primitive state ``[N, 2, 3]`` (positions at slot 0,
+            velocities at slot 1).
+        masses : Optional[Float[Array, 'n']]
+            Particle masses ``[N]``; required on the first call if nothing is
+            cached yet, optional thereafter.
+        dt : Union[float, Array]
+            Outer macro-step size.
+        num_steps : int
+            Number of outer macro-steps, ``>= 1``. Static under ``jit``.
+        fast_substeps : int
+            Inner fast velocity-Verlet micro-steps ``K >= 1`` per macro-step.
+            Static under ``jit``.
+        external_fn : Optional[Callable[..., Array]]
+            Fast external acceleration field ``external_fn(state[, external_args])``
+            accepting ``[N, 2, 3]`` ODISSEO state rows.
+        external_args : Any
+            Parameters of ``external_fn`` (pytree; arrays differentiable).
+        bounds : Optional[Tuple[Float[Array, '3'], Float[Array, '3']]]
+            Optional ``(lower, upper)`` root-box corners forwarded to
+            :meth:`prepare` when building or rebuilding the cached state.
+        rebuild_sources : bool
+            Rebuild ``_prepared_state`` from ``state`` before running the rollout.
+        grad_config : Optional[GradConfig]
+            Gradient-path options forwarded to
+            :meth:`~jaccpot.FastMultipoleMethod.differentiable_accelerations`.
+        checkpoint : Optional[str]
+            ``None``, ``"step"`` (default), ``"nested"``, or ``"offload"``.
+        inner_steps : Optional[int]
+            Segment length for ``checkpoint="nested"`` or ``"offload"``.
+        ad_mode : Optional[str]
+            ``"reverse"``, ``"forward"``, or ``None``.
+        drift_order : str
+            Drift/kick evaluation order (:data:`~jaccpot.runtime.fmm_state.DRIFT_ORDERS`).
+
+        Returns
+        -------
+        RolloutResult
+            ``(positions, velocities, total_acceleration, aux)`` after
+            ``num_steps`` macro-steps.
+
+        Raises
+        ------
+        NotImplementedError
+            If a prepare/rebuild is required while ``state`` or ``masses`` holds
+            JAX tracers (build ``_prepared_state`` eagerly via :meth:`prepare`
+            outside the differentiated function first).
+        ValueError
+            If ``masses`` is ``None`` and no masses have been cached yet, or if
+            ``state`` does not have shape ``(N, 2, 3)``.
+        RuntimeError
+            If ``_prepared_state`` is unexpectedly missing after prepare.
+        """
+        positions = _extract_positions_from_state(state)
+        velocities = jnp.asarray(state)[:, 1, :]
+        traced = _contains_tracer(state) or _contains_tracer(masses)
+        if rebuild_sources or self._prepared_state is None:
+            if traced:
+                raise NotImplementedError(
+                    "the source tree must be built OUTSIDE the differentiated "
+                    "function: prepare_state is not traceable. Call "
+                    "coupler.prepare(state0, masses) once with concrete inputs, "
+                    "then call coupler.respa_rollout(...)."
+                )
+            masses_arr = self._masses if masses is None else masses
+            if masses_arr is None:
+                raise ValueError("masses must be provided on first prepare/evaluation")
+            self.prepare(state, masses_arr, bounds=bounds)
+        prepared_state = self._prepared_state
+        if prepared_state is None:
+            raise RuntimeError("prepared state is unexpectedly missing")
+        masses_arr = self._masses if masses is None else masses
+        if masses_arr is None:
+            raise ValueError("masses must be provided on first prepare/evaluation")
+
+        def slow_step_fn(
+            pos_in: Array,
+            masses_in: Array,
+            params_in: Any = None,
+            aux_in: Any = None,
+        ) -> Tuple[Array, None]:
+            del params_in, aux_in
+            acc = self.solver.differentiable_accelerations(
+                prepared_state,
+                pos_in,
+                masses_in,
+                grad_config=grad_config,
+            )
+            return acc, None
+
+        return differentiable_respa_rollout(
+            slow_step_fn,
+            positions,
+            velocities,
+            jnp.asarray(masses_arr),
+            dt,
+            num_steps,
+            fast_substeps=fast_substeps,
+            external_fn=external_fn,
+            external_args=external_args,
+            checkpoint=checkpoint,
+            inner_steps=inner_steps,
+            ad_mode=ad_mode,
+            drift_order=drift_order,
         )
 
 
