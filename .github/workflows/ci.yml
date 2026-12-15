@@ -246,6 +246,13 @@ jobs:
             workers: 1
             jax_cache: "off"
             timeout: 45
+          # time-dependent external fields (#538): one worker, cold, for its
+          # gradient plan's G1-style forward (as the shards above)
+          - shard: integration-strict-time
+            typecheck: "0"
+            workers: 1
+            jax_cache: "off"
+            timeout: 45
           - shard: integration-strict-grad-arrays
             typecheck: "0"
             workers: 1

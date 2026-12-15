@@ -1945,6 +1945,8 @@ class FastMultipoleMethod:
         scheme: Any = None,
         live_rows: Optional[int] = None,
         drift_order: Literal["summed", "legacy"] = "summed",
+        external_time: Any = None,
+        external_potential_fn: Optional[Callable[..., Array]] = None,
     ) -> tuple[Array, Optional[Any], Optional[Array]]:
         """Strict V2 segmented runner with raw tensor API.
 
@@ -2038,7 +2040,8 @@ class FastMultipoleMethod:
             only (see the impl docstring).
         external_params : Any
             Parameters of the external field (a pytree). Given, the field is called
-            as ``external_acceleration_fn(state, external_params)``, its arrays
+            as ``external_acceleration_fn(state, external_params)`` (with
+            ``external_time``, ``(state, external_params, t)``), its arrays
             traced like ``dt``; ``None`` keeps the one-argument form.
         carry_total_acceleration : bool
             ``carry="particles"`` only, off by default: the returned handle also
@@ -2065,6 +2068,19 @@ class FastMultipoleMethod:
             of ``x`` per step; ``"legacy"`` is ``x + v dt + 0.5 a dt**2`` left to
             right, the bitwise path to runs before A3. Not with a ``scheme`` (its
             ``open_step`` is the drift).
+        external_time : Any
+            A time-dependent field (:mod:`jaccpot.runtime.external_time`): ``t0``
+            (the start state's time) or ``(t_anchor, k0)``. Given, the field is
+            called as ``external_acceleration_fn(state, external_params, t)`` at
+            ``t = t_anchor + (k0 + k) dt`` for its ``k``-th evaluation of the call
+            (an integer step index: segments chain to one call, bit for bit).
+            ``None`` (the default): the one- or two-argument form, every program
+            as without it.
+        external_potential_fn : Optional[Callable[..., Array]]
+            ``carry="particles"`` with ``external_time`` only: the field's
+            potential ``(state, external_params, t) -> [N]``; the scan then
+            accumulates the field's work ``int sum m dPhi/dt dt`` onto the
+            returned handle (``StrictParticleCarry.external_work``).
 
         Returns
         -------
@@ -2102,6 +2118,8 @@ class FastMultipoleMethod:
             scheme=scheme,
             live_rows=None if live_rows is None else int(live_rows),
             drift_order=str(drift_order),
+            external_time=external_time,
+            external_potential_fn=external_potential_fn,
         )
 
     def strict_fused_prepared_eval_fn(

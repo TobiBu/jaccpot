@@ -171,7 +171,13 @@ class StrictParticleCarry:
         ``None`` otherwise.
     external_key : Optional[tuple]
         :func:`external_field_key` of the field and parameters ``acceleration``
-        was computed with (``None``: no field).
+        was computed with (``None``: no field). For a time-dependent field
+        (``strict_run_v2(external_time=...)``) the parameters include the clock
+        at the call's end, so only a call continuing at that time reuses it.
+    external_work : Optional[Array]
+        ``strict_run_v2(external_potential_fn=...)`` only: the work the
+        time-dependent field did over the call's steps, ``int sum m dPhi/dt dt``
+        (a scalar; :mod:`jaccpot.runtime.external_time`). ``None`` otherwise.
     """
 
     template: PreparedShapeTemplate
@@ -182,6 +188,7 @@ class StrictParticleCarry:
     force_key: Optional[tuple] = None
     acceleration: Optional[Array] = None
     external_key: Optional[tuple] = None
+    external_work: Optional[Array] = None
 
 
 def external_field_key(

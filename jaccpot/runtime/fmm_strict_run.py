@@ -1097,6 +1097,8 @@ class StrictRunMixin(_EngineBase):
         scheme: Any = None,
         live_rows: Optional[int] = None,
         drift_order: str = "summed",
+        external_time: Any = None,
+        external_potential_fn: Optional[Callable[..., Array]] = None,
     ) -> tuple[Array, Optional[Any], Optional[Array]]:
         """Run endpoint-correct velocity Verlet with strict prepared-state refresh.
 
@@ -1281,6 +1283,28 @@ class StrictRunMixin(_EngineBase):
             evaluates left to right, the expression of every run before A3 and the
             bitwise path to their states (:func:`jaccpot.runtime.fmm_state.drift_positions`).
             ``"legacy"`` joins the compile keys; the default keys are as before.
+        external_time : Any
+            A time-dependent field (:mod:`jaccpot.runtime.external_time`): ``t0``,
+            the time of the start state, or ``(t_anchor, k0)``, the start state
+            ``k0`` steps after ``t_anchor``. Given, the field is called as
+            ``external_acceleration_fn(state, external_params, t)``
+            (``external_params`` may be ``None``) at
+            ``t = t_anchor + (k0 + k) dt``, ``k = 0`` the start force and
+            ``k = j`` step ``j``'s: an integer step index, so a run in segments
+            (each with its own ``k0``, one ``t_anchor``) evaluates the field at
+            the times of one call, bit for bit. ``t_anchor`` is a literal as a
+            Python number, traced as an array; ``k0`` is traced (another
+            segment compiles nothing). Needs ``add_external`` and the field.
+            ``None`` (the default): every program as without it.
+        external_potential_fn : Optional[Callable[..., Array]]
+            ``carry="particles"`` and ``external_time`` only: the field's
+            potential, ``external_potential_fn(state, external_params, t) -> [N]``
+            (per unit mass). Given, the scan also accumulates the work the
+            time-dependent field does, ``W_t = int sum_i m_i dPhi/dt dt``
+            (:func:`~jaccpot.runtime.external_time.field_power` at the step's
+            force times, trapezoid rule), returned on the handle as
+            ``StrictParticleCarry.external_work`` (this call's steps only). The
+            production runner subtracts it from the energy it reports.
 
         Returns
         -------
@@ -1304,7 +1328,10 @@ class StrictRunMixin(_EngineBase):
             ``donate_state`` is asked without ``carry="particles"``; if
             ``force_params`` are refused (``mac_type='dehnen_error'``) or beyond
             the walk's softening; if ``external_params`` come without an
-            external field; or if a ``scheme`` comes without ``carry="particles"``.
+            external field; if a ``scheme`` comes without ``carry="particles"``;
+            or if ``external_time`` comes without an external field (or is not
+            ``t0`` / ``(t_anchor, k0)``), or ``external_potential_fn`` without
+            ``external_time`` and ``carry="particles"``.
         """
         from jaccpot.runtime.strict_carry import (
             StrictParticleCarry,
@@ -1353,6 +1380,27 @@ class StrictRunMixin(_EngineBase):
             raise ValueError(
                 "external_params needs add_external=True and an "
                 "external_acceleration_fn(state, external_params)"
+            )
+        from jaccpot.runtime.external_time import (
+            call_field,
+            field_power,
+            field_time,
+            resolve_external_time,
+        )
+
+        clock = resolve_external_time(external_time)
+        timed = clock is not None
+        if timed and not (bool(add_external) and external_acceleration_fn is not None):
+            raise ValueError(
+                "external_time needs add_external=True and an "
+                "external_acceleration_fn(state, external_params, t)"
+            )
+        if external_potential_fn is not None and not (
+            timed and carry_mode == "particles"
+        ):
+            raise ValueError(
+                "external_potential_fn (the work of a time-dependent field) needs "
+                "external_time and carry='particles'"
             )
         if carry_mode == "particles":
             # before any work: the particle carry rebuilds from shapes alone
@@ -1494,6 +1542,7 @@ class StrictRunMixin(_EngineBase):
             or not dt_static
             or external_params is not None
             or live_rows is not None
+            or timed
         ):
             step_params = StepParams(
                 force=(
@@ -1502,7 +1551,13 @@ class StrictRunMixin(_EngineBase):
                     else force_resolved
                 ),
                 dt=float(dt) if dt_static else jnp.asarray(dt, state_arr.dtype),
-                external=external_params,
+                # a time-dependent field's clock rides with its parameters: the
+                # anchor (literal or traced) and the start's step index (traced)
+                external=(
+                    (external_params, clock[0], jnp.asarray(clock[1], jnp.int32))
+                    if timed
+                    else external_params
+                ),
                 live=(
                     None
                     if live_rows is None
@@ -1522,6 +1577,9 @@ class StrictRunMixin(_EngineBase):
                 ),
             )
         )
+        if timed:
+            # the three-argument field's programs are never another form's
+            dt_key = (dt_key, "external_time")
         params_args: tuple = () if step_params is None else (step_params,)
         two_arg_external = external_params is not None
         # what a particle carry's handle records its self-gravity was computed with
@@ -1541,12 +1599,47 @@ class StrictRunMixin(_EngineBase):
                 return dt_arr
             return params.dt
 
-        def _external(state_rows: Array, params: Optional[StepParams]) -> Array:
+        def _clock_time(params: Optional[StepParams], index: Any) -> Array:
+            # the time of the evaluation ``index`` steps after the call's start
+            assert params is not None
+            _, anchor, k0 = params.external
+            return field_time(anchor, k0 + index, _dt(params), state_arr.dtype)
+
+        def _external(
+            state_rows: Array, params: Optional[StepParams], index: Any = 0
+        ) -> Array:
+            # the field at ``state_rows``; ``index``: the evaluation's step from
+            # the call's start (0 the start force, j + 1 step j's), read by a
+            # time-dependent field only
             assert external_acceleration_fn is not None
+            if timed:
+                assert params is not None
+                return call_field(
+                    external_acceleration_fn,
+                    state_rows,
+                    params.external[0],
+                    _clock_time(params, index),
+                    True,
+                )
             if two_arg_external:
                 assert params is not None
                 return external_acceleration_fn(state_rows, params.external)
             return external_acceleration_fn(state_rows)
+
+        power_fn: Optional[Callable[..., Array]] = None
+        if external_potential_fn is not None:
+
+            def power_fn(
+                state_rows: Array, masses_rows: Array, params: Any, index: Any
+            ) -> Array:
+                # sum_i m_i dPhi/dt at the evaluation ``index`` steps in
+                return field_power(
+                    external_potential_fn,
+                    state_rows,
+                    masses_rows,
+                    params.external[0],
+                    _clock_time(params, index),
+                )
 
         def _force(params: Optional[StepParams]) -> Optional[ForceParams]:
             return None if params is None else params.force
@@ -1857,7 +1950,9 @@ class StrictRunMixin(_EngineBase):
             )
             if add_external and external_acceleration_fn is not None:
                 acceleration_new = acceleration_self_new + jnp.asarray(
-                    _external(state_position, params),
+                    _external(
+                        state_position, params, None if not timed else scan_x + 1
+                    ),
                     dtype=state_now.dtype,
                 )
             else:
@@ -1923,6 +2018,7 @@ class StrictRunMixin(_EngineBase):
             masses_now: Array,
             ids_now: Array,
             params: Optional[StepParams] = None,
+            scan_x: Any = None,
         ) -> tuple[FusedTopology, Array, Array, Array, Array, Array]:
             # `_advance` with the rows in the carry's order; returns the state, the
             # accelerations, masses and input indices in the NEW tree order
@@ -1975,7 +2071,7 @@ class StrictRunMixin(_EngineBase):
             ids_new = ids_now[perm]
             if add_external and external_acceleration_fn is not None:
                 acceleration_new = acceleration_self_new + jnp.asarray(
-                    _external(state_sorted, params),
+                    _external(state_sorted, params, None if not timed else scan_x + 1),
                     dtype=state_now.dtype,
                 )
             else:
@@ -2011,13 +2107,28 @@ class StrictRunMixin(_EngineBase):
             external_key: Optional[tuple] = None
             start_total: Optional[Array] = None
             handle_total = getattr(handle_in, "acceleration", None)
+            external_key_end: Optional[tuple] = None
             if carry_total_acceleration or handle_total is not None:
                 external_on = (
                     bool(add_external) and external_acceleration_fn is not None
                 )
                 external_key = external_field_key(
                     external_acceleration_fn if external_on else None,
-                    external_params if external_on else None,
+                    (
+                        (external_params, clock[0], clock[1])
+                        if timed
+                        else external_params if external_on else None
+                    ),
+                )
+                # what the returned handle's total was computed with: a
+                # time-dependent field at the call's END time
+                external_key_end = (
+                    external_field_key(
+                        external_acceleration_fn,
+                        (external_params, clock[0], clock[1] + num_steps_i),
+                    )
+                    if timed
+                    else external_key
                 )
             if (
                 handle_total is not None
@@ -2081,9 +2192,11 @@ class StrictRunMixin(_EngineBase):
                 force_key=force_key,
                 start_total=start_total,
                 return_total=bool(carry_total_acceleration),
-                external_key=external_key,
+                external_key=external_key_end,
                 caps_only=caps_only,
                 live_rows=live_rows,
+                timed=timed,
+                power_fn=power_fn,
             )
         else:
             from jaccpot.runtime.fused_topology import NEEDS_FIELDS
@@ -2200,7 +2313,7 @@ class StrictRunMixin(_EngineBase):
                     # (keeps the no-callback path byte-for-byte unchanged).
                     scan_xs = (
                         jnp.arange(num_steps_i, dtype=jnp.int32)
-                        if step_callback is not None
+                        if step_callback is not None or timed
                         else None
                     )
                     return jax.lax.scan(
@@ -2386,6 +2499,8 @@ class StrictRunMixin(_EngineBase):
         external_key: Optional[tuple] = None,
         caps_only: bool = False,
         live_rows: Optional[int] = None,
+        timed: bool = False,
+        power_fn: Optional[Callable[..., Array]] = None,
     ) -> tuple[Array, Any, Optional[Array]]:
         """The fused scan of ``strict_run_v2(carry="particles")``.
 
@@ -2494,6 +2609,15 @@ class StrictRunMixin(_EngineBase):
         live_rows : Optional[int]
             ``strict_run_v2``'s escaper split: a retry re-prepares the tree rows
             only, in their box. ``None``: every row.
+        timed : bool
+            A time-dependent field (``strict_run_v2``'s ``external_time``): the
+            scan feeds each step its index, from which the step's field time is
+            computed.
+        power_fn : Optional[Callable[..., Array]]
+            ``power_fn(state, masses, step_params, index) -> scalar``, the
+            field's ``sum m dPhi/dt`` at the evaluation ``index`` steps in: the
+            scan accumulates its trapezoid integral, the handle's
+            ``external_work``. ``None``: no ledger, the carry as without it.
 
         Returns
         -------
@@ -2520,6 +2644,9 @@ class StrictRunMixin(_EngineBase):
         # the scan's total acceleration as an output of its own: with a field only
         # (without one it is the self-gravity, which is returned anyway)
         total_out = bool(return_total) and external_active
+        # the time-dependent field's work ledger: (last power, work) ride last in
+        # the carry, the work last among the outputs
+        work_on = power_fn is not None
 
         def _runner_for(
             prov_i: FusedForceProvider,
@@ -2540,6 +2667,7 @@ class StrictRunMixin(_EngineBase):
                 bool(donate_state_i),
                 bool(donate_acc_i),
                 *prov_i.key(),
+                *((("external_work",),) if work_on else ()),
                 # the tree-order flag stays last (tests read key[-1])
                 total_out,
                 advance_tree is not None,
@@ -2590,6 +2718,7 @@ class StrictRunMixin(_EngineBase):
                             carry[7],
                             carry[8],
                             params=params_in,
+                            scan_x=scan_x,
                         )
                         tree_rows: tuple = (masses_new, ids_new)
                         scale_new = scale_now  # never both (see tree_order)
@@ -2626,6 +2755,23 @@ class StrictRunMixin(_EngineBase):
                     # the stream stops, so it never sees a failed step's state
                     if emit_step is not None:
                         emit_step(scan_x, state_new, ok_new)
+                    work_rows: tuple = ()
+                    if work_on:
+                        # the trapezoid rule over the step: the power at its
+                        # start (carried) and at its end (the force's time)
+                        assert power_fn is not None
+                        power_prev, work_now = carry[-2:]
+                        power_new = power_fn(
+                            state_new,
+                            tree_rows[0] if tree_rows else masses_in,
+                            params_in,
+                            scan_x + 1,
+                        )
+                        half_dt = 0.5 * jnp.asarray(params_in.dt, dtype=power_new.dtype)
+                        work_rows = (
+                            power_new,
+                            work_now + half_dt * (power_prev + power_new),
+                        )
                     return (
                         state_new,
                         acc_new,
@@ -2635,11 +2781,12 @@ class StrictRunMixin(_EngineBase):
                         done + ok_new.astype(jnp.int32),
                         scale_new,
                         *tree_rows,
+                        *work_rows,
                     ), (state_new if return_history else None)
 
                 scan_xs = (
                     jnp.arange(n_steps, dtype=jnp.int32)
-                    if emit_step is not None
+                    if emit_step is not None or timed
                     else None
                 )
                 tree_rows0: tuple = ()
@@ -2649,6 +2796,11 @@ class StrictRunMixin(_EngineBase):
                         masses_in,
                         jnp.arange(masses_in.shape[0], dtype=INDEX_DTYPE),
                     )
+                work_rows0: tuple = ()
+                if work_on:
+                    assert power_fn is not None
+                    power0 = power_fn(state_initial, masses_in, params_in, 0)
+                    work_rows0 = (power0, jnp.zeros_like(power0))
                 carry_f, history = jax.lax.scan(
                     _step,
                     (
@@ -2660,6 +2812,7 @@ class StrictRunMixin(_EngineBase):
                         jnp.zeros((), jnp.int32),
                         scale_initial,
                         *tree_rows0,
+                        *work_rows0,
                     ),
                     xs=scan_xs,
                     length=int(n_steps),
@@ -2685,7 +2838,8 @@ class StrictRunMixin(_EngineBase):
                             .set(acc_f, unique_indices=True)
                         )
                 outputs = (state_f, acc_self_f, ok_f, needs_f, done_f, scale_f)
-                return outputs + ((acc_f,) if total_out else ()), history
+                outputs = outputs + ((acc_f,) if total_out else ())
+                return outputs + ((carry_f[-1],) if work_on else ()), history
 
             donate = ((0,) if donate_state_i else ()) + ((1,) if donate_acc_i else ())
 
@@ -2857,7 +3011,7 @@ class StrictRunMixin(_EngineBase):
                     ran_scan = False
                     ok_all, done = ok_initial, jnp.zeros((), jnp.int32)
                     state_out = acc_self_out = history_out = scale_out = None
-                    acc_total_out = None
+                    acc_total_out = work_out = None
             if ran_scan:
                 runner = _runner_for(
                     prov_i,
@@ -2886,6 +3040,7 @@ class StrictRunMixin(_EngineBase):
                     scale_out,
                 ) = outputs[:6]
                 acc_total_out = outputs[6] if total_out else acc_self_out
+                work_out = outputs[-1] if work_on else None
                 del acc0, outputs
             self._strict_static_target_block_capacity_ok = bool(
                 np.asarray(jax.device_get(ok_all))
@@ -2906,6 +3061,7 @@ class StrictRunMixin(_EngineBase):
                     force_key=force_key,
                     acceleration=acc_total_out if return_total else None,
                     external_key=external_key if return_total else None,
+                    external_work=work_out,
                 )
                 return state_out, handle, history_out
             needs = np.asarray(jax.device_get(walk_needs)).astype(np.int64)

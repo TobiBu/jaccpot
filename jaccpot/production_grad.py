@@ -114,6 +114,7 @@ import jax.numpy as jnp
 import numpy as np
 from beartype.typing import Callable
 
+from jaccpot.runtime.external_time import field_time
 from jaccpot.runtime.fused_topology import NEEDS_FIELDS
 from jaccpot.runtime.grad_rollout import (
     RolloutResult,
@@ -488,30 +489,42 @@ def _under_plan(
 
 
 def _field_at(
-    field: Optional[Callable[..., Any]], args: Any, x: Any, v: Any
+    field: Optional[Callable[..., Any]],
+    args: Any,
+    x: Any,
+    v: Any,
+    t: Any = None,
+    timed: bool = False,
 ) -> Optional[Any]:
     """The external field at ``(x, v)``, as ``strict_run_v2``'s start total adds it.
 
     Parameters
     ----------
     field : Optional[Callable[..., Any]]
-        ``field(rows)`` or ``field(rows, args)``.
+        ``field(rows)``, ``field(rows, args)``, or with ``timed``
+        ``field(rows, args, t)``.
     args : Any
         Its parameters, or ``None``.
     x : Any
         ``[N, 3]``.
     v : Any
         ``[N, 3]``.
+    t : Any
+        The time (``timed`` only).
+    timed : bool
+        The time-dependent form (:mod:`jaccpot.runtime.external_time`).
 
     Returns
     -------
     Optional[Any]
         ``[N, 3]`` in ``x``'s dtype, or ``None``.
     """
+    from jaccpot.runtime.external_time import call_field
+
     if field is None:
         return None
     rows = jnp.stack([x, v], axis=1)
-    out = field(rows) if args is None else field(rows, args)
+    out = call_field(field, rows, args, t, timed)
     return jnp.asarray(out, dtype=x.dtype)
 
 
@@ -551,6 +564,11 @@ class GradientPlan:
     drift_order : str
         The runner's ``GalaxySettings.drift_order``: the rollout drifts as the
         pre-pass did (``"summed"``, the default since A3, or ``"legacy"``).
+    clock : Optional[tuple]
+        A time-dependent field (the runner's ``external_time_dependent``): the
+        run's time anchor ``(t_anchor, step_anchor)``; segment ``k`` rolls out
+        with ``external_time=(t_anchor, step_k - step_anchor)``, the times its
+        pre-pass scan used. ``None``: a steady field (or none).
     """
 
     engine: Any
@@ -561,6 +579,7 @@ class GradientPlan:
     external_fn: Optional[Callable[..., Any]]
     forward: Any
     drift_order: str = "summed"
+    clock: Optional[tuple] = None
     _programs: dict = dataclasses.field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -772,14 +791,25 @@ class GradientPlan:
                 ),
             )
 
-        def plus_field(acc: Any, x_in: Any, v_in: Any) -> Any:
+        clock = self.clock
+
+        def seg_time(seg: Any) -> Any:
+            # a time-dependent field's clock for the segment's rollout
+            return (clock[0], int(seg.step) - int(clock[1]))
+
+        def plus_field(acc: Any, x_in: Any, v_in: Any, seg: Any) -> Any:
             # A segment's start total as the runner builds it: the self-gravity
             # plus the field at the start state, added EAGERLY, one op at a time.
             # The barrier keeps XLA from contracting the field's last multiply into
             # this add (an FMA): the NFW field itself is bitwise eager or jitted,
             # but 3530 of 12288 totals moved by an ulp without it (CPU, float64)
             acc = jnp.asarray(acc, dtype)
-            extra = _field_at(field, args, x_in, v_in)
+            t = None
+            if clock is not None:
+                t = field_time(
+                    clock[0], seg_time(seg)[1], jnp.asarray(dt, dtype), dtype
+                )
+            extra = _field_at(field, args, x_in, v_in, t, clock is not None)
             return acc if extra is None else acc + jax.lax.optimization_barrier(extra)
 
         # a restart's start values: the file's value, the recomputed force's
@@ -862,16 +892,16 @@ class GradientPlan:
                     else:
                         acc0 = keep_value(
                             jnp.asarray(restart["acceleration"], dtype),
-                            plus_field(acc_r, x, v),
+                            plus_field(acc_r, x, v, seg),
                         )
                         aux0 = (f_b_r, bits, needs)
                 elif seg.kind == "start":
                     # the start force's f_b feeds the first step
                     acc_self, aux0 = self_force(x, m, (seed, bits, needs))
-                    acc0 = plus_field(acc_self, x, v)
+                    acc0 = plus_field(acc_self, x, v, seg)
                 elif seg.kind in ("seed_kept", "eager_self"):
                     acc_self, inner = self_force(x, m, (seed, bits, needs))
-                    acc0 = plus_field(acc_self, x, v)
+                    acc0 = plus_field(acc_self, x, v, seg)
                     # the seed again for the first step (the runner discards the
                     # start force's f_b), with the start force's verdict
                     aux0 = (seed, inner[1], inner[2])
@@ -883,7 +913,7 @@ class GradientPlan:
                             jnp.asarray(restart["self_acceleration"], dtype), acc_r
                         )
                     )
-                    acc0 = plus_field(acc_self, x, v)
+                    acc0 = plus_field(acc_self, x, v, seg)
                     aux0 = (seed, *verdict(bits, needs))
                 else:
                     raise ValueError(f"unknown segment start kind {seg.kind!r}")
@@ -900,6 +930,7 @@ class GradientPlan:
                     acceleration=acc0,
                     **rollout_kw,
                     **_start_aux_kw(start_aux),
+                    **({} if clock is None else {"external_time": seg_time(seg)}),
                 )
                 inner = out.aux
                 if carry_self:
@@ -1747,4 +1778,9 @@ class _Recorder:
             external_fn=self.runner.external_acceleration_fn,
             forward=forward,
             drift_order=str(getattr(self.runner.settings, "drift_order", "summed")),
+            clock=(
+                (float(forward.time_anchor[0]), int(forward.time_anchor[1]))
+                if getattr(self.runner, "external_time_dependent", False)
+                else None
+            ),
         )
