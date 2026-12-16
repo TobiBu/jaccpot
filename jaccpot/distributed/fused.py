@@ -711,6 +711,13 @@ def _cross_near_lanes(
         cross_near_acceleration,
         cross_near_acceleration_direct,
     )
+    from jaccpot.softening import is_per_particle_softening
+
+    if is_per_particle_softening(getattr(engine, "softening", 0.0)):
+        raise NotImplementedError(
+            "Distributed fused FMM does not yet support per-particle softening "
+            "(halo softening exchange is deferred to a follow-up PR)."
+        )
 
     tree = refreshed.tree
     num_internal = int(jnp.asarray(tree.left_child).shape[0])

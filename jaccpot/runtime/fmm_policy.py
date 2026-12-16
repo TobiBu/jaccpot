@@ -857,7 +857,7 @@ class PolicyMixin(_EngineBase):
             neighbor_leaf_indices=neighbor_list.leaf_indices,
             neighbor_indices=neighbor_list.neighbors,
             max_leaf_size=int(tree_artifacts.leaf_cap),
-            softening=float(self.softening),
+            softening=float(self.softening_max),
             gravitational_constant=float(self.G),
             far_center_inflation=float(
                 getattr(self, "mac_force_scale_fb_inflation", 1.0)

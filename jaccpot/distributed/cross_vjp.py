@@ -492,6 +492,13 @@ def cross_near_direct_cvjp(
         ``(n, 3)`` cross acceleration of the sorted local rows; with
         ``with_force_scale``, ``(acceleration, force_scale (n,))``.
     """
+    from jaccpot.softening import is_per_particle_softening
+
+    if is_per_particle_softening(softening_sq):
+        raise NotImplementedError(
+            "Distributed cross-near VJP does not yet support per-particle "
+            "softening (halo softening exchange is deferred to a follow-up PR)."
+        )
     static = _CrossNearStatic(
         num_target_leaves=int(num_target_leaves),
         leaf_width=int(leaf_width),

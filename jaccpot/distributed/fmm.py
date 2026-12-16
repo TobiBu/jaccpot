@@ -56,8 +56,9 @@ from jax import shard_map
 from jax.sharding import PartitionSpec as P
 from jax.typing import ArrayLike
 from yggdrax import build_interactions_and_neighbors
-from yggdrax.distributed import device_count, make_mesh
+from yggdrax.distributed import device_count
 from yggdrax.distributed import let as _yggdrax_let
+from yggdrax.distributed import make_mesh
 from yggdrax.distributed.cross_walk import dual_tree_walk_cross_impl
 from yggdrax.distributed.let import (
     build_coarse_frontier,
@@ -1757,10 +1758,17 @@ def _make_fn(
             f"halo_exchange must be one of {GRAD_HALO_EXCHANGES}; got {halo_exchange!r}"
         )
 
+    from jaccpot.softening import is_per_particle_softening
+
     p = config.order
     leaf = config.leaf_size
     G = config.G
     soft = config.softening
+    if is_per_particle_softening(soft):
+        raise NotImplementedError(
+            "Distributed FMM does not yet support per-particle softening "
+            "(halo softening exchange is deferred to a follow-up PR)."
+        )
     soft_kernel = resolve_softening_kernel(config.softening_kernel)
     soft_floor = float(soft) * (
         support_factor(soft_kernel)

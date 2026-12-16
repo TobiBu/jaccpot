@@ -54,7 +54,11 @@ from jaccpot.operators.real_harmonics import (
 )
 from jaccpot.operators.symmetric_tensors import component_lift_index_map_3d
 from jaccpot.softening import (
+    combine_pair_softening_params,
+    is_per_particle_softening,
     masked_pair_factors,
+    per_particle_softening_params,
+    resolve_softening_combine,
     resolve_softening_kernel,
     softening_params_from_sq,
 )
@@ -529,6 +533,7 @@ def _prepare_tree_evaluation_inputs(
         "G",
         "softening",
         "softening_kernel",
+        "softening_combine",
         "expansion_basis",
         "nearfield_mode",
         "nearfield_edge_chunk_size",
@@ -632,6 +637,8 @@ def _evaluate_tree_compiled_impl(
     G: float,
     softening: float,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
+    softening_sorted: Optional[Float[Array, "n"]] = None,
     order: int,
     expansion_basis: ExpansionBasis,
     max_leaf_size: int,
@@ -828,6 +835,9 @@ def _evaluate_tree_compiled_impl(
         and precomputed_target_block_valid_mask_padded.shape
         == precomputed_target_block_source_leaf_ids_padded.shape
     )
+    softening_for_near: Union[float, Array] = (
+        softening if softening_sorted is None else softening_sorted
+    )
     if use_specialized_large_n:
         near = compute_leaf_p2p_accelerations_large_n_accel_only(
             tree,
@@ -835,8 +845,9 @@ def _evaluate_tree_compiled_impl(
             positions,
             masses,
             G=G,
-            softening=softening,
+            softening=softening_for_near,
             softening_kernel=softening_kernel,
+            softening_combine=softening_combine,
             edge_chunk_size=nearfield_edge_chunk_size,
             precomputed_target_leaf_ids=(
                 precomputed_target_leaf_ids if use_precomputed else None
@@ -898,8 +909,9 @@ def _evaluate_tree_compiled_impl(
             positions,
             masses,
             G=G,
-            softening=softening,
+            softening=softening_for_near,
             softening_kernel=softening_kernel,
+            softening_combine=softening_combine,
             max_leaf_size=max_leaf_size,
             return_potential=return_potential,
             nearfield_mode=nearfield_mode,
@@ -1004,6 +1016,7 @@ def _evaluate_prepared_tree(
     near_field_derivatives: bool = True,
     nearfield_mode_override: Optional[str] = None,
     nearfield_reverse_options: Optional[Any] = None,
+    softening_sorted: Optional[Float[Array, "n"]] = None,
 ) -> Union[
     Array,
     Tuple[Array, Array],
@@ -1097,6 +1110,10 @@ def _evaluate_prepared_tree(
         returned none -- an internal inconsistency, not a user error.
     """
 
+    softening_for_near: Union[float, Array] = (
+        softening_sorted if softening_sorted is not None else fmm.softening
+    )
+    softening_combine = getattr(fmm, "softening_combine", None)
     if int(max_acc_derivative_order) > 0:
         nearfield_mode = fmm._resolve_nearfield_mode(
             num_particles=int(positions_sorted.shape[0])
@@ -1111,8 +1128,9 @@ def _evaluate_prepared_tree(
             positions_sorted,
             masses_sorted,
             G=fmm.G,
-            softening=fmm.softening,
+            softening=softening_for_near,
             softening_kernel=fmm.softening_kernel,
+            softening_combine=softening_combine,
             max_leaf_size=max_leaf_size,
             return_potential=return_potential,
             nearfield_mode=nearfield_mode,
@@ -1148,7 +1166,7 @@ def _evaluate_prepared_tree(
                 positions_sorted,
                 masses_sorted,
                 G=fmm.G,
-                softening=fmm.softening,
+                softening=softening_for_near,
                 softening_kernel=fmm.softening_kernel,
                 max_leaf_size=max_leaf_size,
                 max_derivative_order=int(max_acc_derivative_order),
@@ -1200,6 +1218,7 @@ def _evaluate_prepared_tree(
         precomputed_chunk_unique_indices=nearfield_chunk_unique_indices,
         max_leaf_size=max_leaf_size,
         return_potential=return_potential,
+        softening_sorted=softening_sorted,
         **extra_kwargs,
     )
 
@@ -1480,13 +1499,14 @@ def _compute_targeted_nearfield(
     source_indices: Int[Array, "t srcslots"],
     source_mask: Bool[Array, "t srcslots"],
     G: Union[float, Array],
-    softening: float,
+    softening: Union[float, Float[Array, ""], Float[Array, "n"]],
     return_potential: bool,
     velocities_sorted: Optional[Array] = None,
     return_jerk: bool = False,
     return_snap: bool = False,
     return_crackle: bool = False,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
 ) -> tuple[Array, Optional[Array], Optional[Array], Optional[Array], Optional[Array]]:
     """Compute near-field contributions for target particles only.
 
@@ -1548,7 +1568,17 @@ def _compute_targeted_nearfield(
     target_positions = positions_sorted[target_sorted_indices]
     dtype = positions_sorted.dtype
     g_const = jnp.asarray(G, dtype=dtype)
-    softening_sq = jnp.asarray(float(softening) ** 2, dtype=dtype)
+    per_particle = is_per_particle_softening(softening)
+    if per_particle and (return_jerk or return_snap or return_crackle):
+        raise NotImplementedError(
+            "Targeted near-field time derivatives (jerk/snap/crackle) do not yet "
+            "support per-particle softening."
+        )
+    softening_sq = (
+        jnp.asarray(softening, dtype=dtype) ** 2
+        if per_particle
+        else jnp.asarray(float(softening) ** 2, dtype=dtype)
+    )
     target_velocities = (
         velocities_sorted[target_sorted_indices]
         if velocities_sorted is not None
@@ -1584,6 +1614,29 @@ def _compute_targeted_nearfield(
     src_mass = masses_sorted[source_indices]
     diff = target_positions[:, None, :] - src_pos
     kernel = resolve_softening_kernel(softening_kernel)
+    if per_particle:
+        soft_arr = jnp.asarray(softening, dtype=dtype)
+        combine_rule = resolve_softening_combine(softening_combine)
+        p0_all, p1_all = per_particle_softening_params(kernel, soft_arr, dtype)
+        pair_params = combine_pair_softening_params(
+            kernel,
+            p0_all[target_sorted_indices][:, None],
+            p1_all[target_sorted_indices][:, None],
+            p0_all[source_indices],
+            p1_all[source_indices],
+            combine=combine_rule,
+        )
+        r2 = jnp.sum(diff * diff, axis=-1)
+        g, psi, _ = masked_pair_factors(
+            r2, source_mask, pair_params, kernel, potential=return_potential
+        )
+        near_acc = -g_const * jnp.sum((g * src_mass)[..., None] * diff, axis=1)
+        pot = (
+            -g_const * jnp.sum(psi * src_mass, axis=1)
+            if (return_potential and psi is not None)
+            else None
+        )
+        return near_acc, pot, None, None, None
     if kernel != "plummer":
         return _targeted_nearfield_compact(
             diff=diff,
@@ -1830,6 +1883,7 @@ def _evaluate_prepared_tree_targets(
     return_potential: bool,
     max_acc_derivative_order: int = 0,
     near_field_derivatives: bool = True,
+    softening_sorted: Optional[Float[Array, "n"]] = None,
 ) -> Union[
     Array,
     Tuple[Array, Array],
@@ -1914,6 +1968,15 @@ def _evaluate_prepared_tree_targets(
         target_leaf_positions=target_leaf_positions,
         nearfield_interop=nearfield_view,
     )
+    softening_for_near: Union[float, Array] = (
+        softening_sorted
+        if softening_sorted is not None
+        else (
+            fmm.softening
+            if is_per_particle_softening(fmm.softening)
+            else float(fmm.softening)
+        )
+    )
     near_acc, near_pot, _, _, _ = _compute_targeted_nearfield(
         positions_sorted=positions_sorted,
         masses_sorted=masses_sorted,
@@ -1921,8 +1984,9 @@ def _evaluate_prepared_tree_targets(
         source_indices=near_source_idx,
         source_mask=near_source_mask,
         G=g_const,
-        softening=float(fmm.softening),
+        softening=softening_for_near,
         softening_kernel=fmm.softening_kernel,
+        softening_combine=getattr(fmm, "softening_combine", None),
         return_potential=return_potential,
     )
     far_grad, far_potential_pre, far_derivatives = (
@@ -1950,7 +2014,7 @@ def _evaluate_prepared_tree_targets(
                 near_source_idx,
                 near_source_mask,
                 G=g_const,
-                softening=float(fmm.softening),
+                softening=softening_for_near,
                 softening_kernel=fmm.softening_kernel,
                 max_derivative_order=int(max_acc_derivative_order),
             )

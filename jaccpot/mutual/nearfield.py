@@ -38,7 +38,11 @@ from jax import lax
 from jaxtyping import Array
 
 from jaccpot.softening import (
+    combine_pair_softening_params,
+    is_per_particle_softening,
     masked_pair_factors,
+    per_particle_softening_params_from_sq,
+    resolve_softening_combine,
     resolve_softening_kernel,
     softening_params,
 )
@@ -190,6 +194,9 @@ def _block_forces(
     softening: float,
     G: float,
     softening_kernel: Optional[str] = None,
+    soft_sq_a: Optional[Array] = None,
+    soft_sq_b: Optional[Array] = None,
+    softening_combine: Optional[str] = None,
 ) -> Array:
     """Return ``F[c, i, j] = G m_i m_j dr_ij / r_ij^3`` for a batch of blocks.
 
@@ -228,7 +235,26 @@ def _block_forces(
     """
     dr = x_b[:, None, :, :] - x_a[:, :, None, :]
     kernel = resolve_softening_kernel(softening_kernel)
-    if kernel == "plummer":
+    if soft_sq_a is not None and soft_sq_b is not None:
+        combine = resolve_softening_combine(softening_combine)
+        sp_a = per_particle_softening_params_from_sq(
+            kernel, soft_sq_a, combine=combine, dtype=dr.dtype
+        )
+        sp_b = per_particle_softening_params_from_sq(
+            kernel, soft_sq_b, combine=combine, dtype=dr.dtype
+        )
+        params = combine_pair_softening_params(
+            sp_a[:, :, None, 0],
+            sp_a[:, :, None, 1],
+            sp_b[:, None, :, 0],
+            sp_b[:, None, :, 1],
+            kernel,
+            combine,
+        )
+        inv_r3 = masked_pair_factors(jnp.sum(dr * dr, axis=-1), valid, params, kernel)[
+            0
+        ]
+    elif kernel == "plummer":
         r2 = jnp.sum(dr * dr, axis=-1) + jnp.asarray(softening, dtype=dr.dtype) ** 2
         # Double-`where`: the guarded r2 is substituted *before* the reciprocal so
         # the reverse pass never evaluates d(r^-3)/d(r2) at an invalid pair. A
@@ -294,7 +320,7 @@ def mutual_near_field_forces(
     near_b: Array,
     near_valid: Array,
     self_leaves: Array,
-    softening: float,
+    softening: float | Array,
     G: float = 1.0,
     rung: Optional[Array] = None,
     level_weights: Optional[Array] = None,
@@ -303,6 +329,7 @@ def mutual_near_field_forces(
     interpret: bool = False,
     skip_padded_chunks: bool = False,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
 ) -> Array:
     """Return the mutual near-field **force** on every particle.
 
@@ -410,6 +437,8 @@ def mutual_near_field_forces(
         if rung is None
         else jnp.clip(jnp.asarray(rung), 0, max(num_levels - 1, 0)).astype(dtype)
     )
+    per_particle = is_per_particle_softening(softening)
+    combine_rule = resolve_softening_combine(softening_combine)
     soft_sq = jnp.asarray(softening, dtype=dtype) ** 2
     g_arr = jnp.asarray(G, dtype=dtype)
 
@@ -422,31 +451,10 @@ def mutual_near_field_forces(
         exclude_diagonal: bool,
         emit_b: bool,
     ) -> tuple[Array, Array, Array, Array]:
-        """Gather two leaf blocks, run the kernel, return ``(F_a, F_b)``.
-
-        Parameters
-        ----------
-        la : Array
-            Leaf index of the ``a`` side of each pair in the chunk.
-        lb : Array
-            Leaf index of the ``b`` side.
-        va : Array
-            Occupancy mask of the ``a`` blocks.
-        vb : Array
-            Occupancy mask of the ``b`` blocks.
-        exclude_diagonal : bool
-            Drop ``i == j``; set on the self-pair path, where ``la is lb``.
-        emit_b : bool
-            Produce the ``b``-side force. Cleared on the self-pair path, where
-            both sides are the same block.
-
-        Returns
-        -------
-        tuple[Array, Array, Array, Array]
-            ``(particles_a, particles_b, F_a, F_b)`` -- the two index arrays the
-            caller scatters into, alongside the two force blocks.
-        """
-        from jaccpot.pallas.nearfield_mutual import mutual_leafpair_block_cvjp
+        from jaccpot.pallas.nearfield_mutual import (
+            mutual_leafpair_block_cvjp,
+            mutual_leafpair_block_per_particle_cvjp,
+        )
 
         pa, pb = leaf_particles[la], leaf_particles[lb]
         xa = positions[pa]
@@ -455,6 +463,30 @@ def mutual_near_field_forces(
         mb = jnp.where(vb, masses[pb], jnp.zeros_like(masses[pb]))
         ra = jnp.zeros(ma.shape, dtype=dtype) if rung_f is None else rung_f[pa]
         rb = jnp.zeros(mb.shape, dtype=dtype) if rung_f is None else rung_f[pb]
+        if per_particle:
+            sa = jnp.where(va, soft_sq[pa], jnp.zeros_like(ma))
+            sb = jnp.where(vb, soft_sq[pb], jnp.zeros_like(mb))
+            f_a, f_b = mutual_leafpair_block_per_particle_cvjp(
+                xa,
+                ma,
+                va.astype(dtype),
+                xb,
+                mb,
+                vb.astype(dtype),
+                ra,
+                rb,
+                lw_arr,
+                sa,
+                sb,
+                g_arr,
+                num_levels,
+                bool(exclude_diagonal),
+                bool(emit_b),
+                bool(interpret),
+                resolve_softening_kernel(softening_kernel),
+                combine_rule,
+            )
+            return pa, pb, f_a, f_b
         f_a, f_b = mutual_leafpair_block_cvjp(
             xa,
             ma,
@@ -523,6 +555,11 @@ def mutual_near_field_forces(
             pair_valid = valid_slot[:, :, None] & valid_slot[:, None, :]
             pair_valid = pair_valid & ~jnp.eye(max_leaf_size, dtype=bool)[None, :, :]
             weights = _pair_weights(r, r, level_weights)
+            s_block = (
+                jnp.where(valid_slot, soft_sq[particles], jnp.zeros_like(m))
+                if per_particle
+                else None
+            )
             block = _block_forces(
                 x,
                 m,
@@ -530,9 +567,12 @@ def mutual_near_field_forces(
                 m,
                 pair_valid,
                 weights,
-                softening=softening,
+                softening=0.0 if per_particle else softening,
                 G=G,
                 softening_kernel=softening_kernel,
+                soft_sq_a=s_block,
+                soft_sq_b=s_block,
+                softening_combine=combine_rule,
             )
             contrib = jnp.where(valid_slot[..., None], jnp.sum(block, axis=2), 0.0)
             return acc.at[particles].add(contrib.astype(acc.dtype)), None
@@ -573,6 +613,12 @@ def mutual_near_field_forces(
         xb, mb, rb = _gather_leaf_block(positions, masses, rung, pb, vb)
         pair_valid = va[:, :, None] & vb[:, None, :]
         weights = _pair_weights(ra, rb, level_weights)
+        sa_block = (
+            jnp.where(va, soft_sq[pa], jnp.zeros_like(ma)) if per_particle else None
+        )
+        sb_block = (
+            jnp.where(vb, soft_sq[pb], jnp.zeros_like(mb)) if per_particle else None
+        )
         block = _block_forces(
             xa,
             ma,
@@ -580,9 +626,12 @@ def mutual_near_field_forces(
             mb,
             pair_valid,
             weights,
-            softening=softening,
+            softening=0.0 if per_particle else softening,
             G=G,
             softening_kernel=softening_kernel,
+            soft_sq_a=sa_block,
+            soft_sq_b=sb_block,
+            softening_combine=combine_rule,
         )
         # One evaluation, two applications: the `b` side is the *negation* of the
         # same tensor, never an independent recomputation.

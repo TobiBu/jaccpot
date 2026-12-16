@@ -1083,18 +1083,24 @@ def resolve_grad_force_params(fmm: Any, force_params: Any) -> Any:
         frozen lists' eq (16a) thresholds were built with them (the fused lane's
         refusal, user decision S2).
     """
+    from jaccpot.softening import is_per_particle_softening
+
     from .fused_topology import ForceParams, _is_static
 
     if force_params is None:
         return None
     engine = _engine(fmm)
-    own_g, own_eps2 = float(engine.G), float(engine.softening) ** 2
-    if (
-        force_params.is_static()
-        and float(force_params.G) == own_g
-        and float(force_params.eps2) == own_eps2
-    ):
-        return None
+    own_g = float(engine.G)
+    if not is_per_particle_softening(engine.softening):
+        own_eps2 = float(engine.softening) ** 2
+        if (
+            force_params.is_static()
+            and float(force_params.G) == own_g
+            and float(force_params.eps2) == own_eps2
+        ):
+            return None
+    else:
+        own_eps2 = float(engine.softening_max) ** 2
     if str(getattr(engine, "mac_type", "")) == "dehnen_error":
         raise ValueError(
             "mac_type='dehnen_error' takes the solver's own G and softening only "
@@ -1210,14 +1216,20 @@ def evaluate_large_n_state_at_positions_and_masses_sorted(
             f"{tuple(state.masses_sorted.shape)}, got {tuple(masses.shape)}"
         )
 
+    from jaccpot.softening import is_per_particle_softening
+
     engine = _engine(fmm)
     # the engine's G and softening (literals), or the caller's -- as production
     g_far = float(getattr(engine, "G")) if force_params is None else force_params.G
-    near_kw = (
-        {}
-        if force_params is None
-        else {"G": force_params.G, "softening_sq": force_params.eps2}
-    )
+    if force_params is None:
+        near_kw: dict[str, Any] = {}
+    else:
+        eps2_arg = force_params.eps2
+        if is_per_particle_softening(eps2_arg):
+            eps2_arg = jnp.asarray(eps2_arg)[
+                jnp.asarray(state.tree.particle_indices, dtype=INDEX_DTYPE)
+            ]
+        near_kw = {"G": force_params.G, "softening_sq": eps2_arg}
     near_acc = jnp.zeros_like(positions)
     far_acc = jnp.zeros_like(positions)
     near_scale = None

@@ -197,6 +197,7 @@ __all__ = [
     jax.jit,
     static_argnames=(
         "softening_kernel",
+        "softening_combine",
         "target_leaf_batch_size",
         "source_slot_tile_size",
         "source_slot_scan_unroll",
@@ -216,6 +217,7 @@ def _compute_radix_fast_lane_payload_pairs_impl(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     target_leaf_batch_size: int,
     source_slot_tile_size: int,
     source_slot_scan_unroll: int,
@@ -313,6 +315,8 @@ def _compute_radix_fast_lane_payload_pairs_impl(
         dtype=INDEX_DTYPE,
     )
 
+    per_particle_soft = softening_sq.ndim == 1
+
     def _batch_body(batch_start):
         target_leaf_ids = batch_start + leaf_batch_offsets
         target_active = target_leaf_ids < num_target_leaves
@@ -344,6 +348,17 @@ def _compute_radix_fast_lane_payload_pairs_impl(
             ),
             (leaf_batch * slot_tile, target_leaf_size),
         )
+        if per_particle_soft:
+            batch_target_soft_sq = softening_sq[batch_target_ids]
+            flat_target_soft_sq_base = jnp.reshape(
+                jnp.broadcast_to(
+                    batch_target_soft_sq[:, None, :],
+                    (leaf_batch, slot_tile, target_leaf_size),
+                ),
+                (leaf_batch * slot_tile, target_leaf_size),
+            )
+        else:
+            flat_target_soft_sq_base = None
 
         def _source_tile_body(local_acc, slot_start):
             slot_ids = slot_start + source_slot_offsets
@@ -370,6 +385,12 @@ def _compute_radix_fast_lane_payload_pairs_impl(
             )
             flat_slot_valid = tile_slot_valid.reshape((leaf_batch * slot_tile,))
             flat_target_mask = flat_target_mask_base & flat_slot_valid[:, None]
+            if per_particle_soft:
+                flat_src_soft_sq = softening_sq[tile_source_ids].reshape(
+                    (leaf_batch * slot_tile, source_leaf_size)
+                )
+            else:
+                flat_src_soft_sq = None
 
             pair_acc, _ = _pair_contributions_batched(
                 flat_target_pos_base,
@@ -381,6 +402,9 @@ def _compute_radix_fast_lane_payload_pairs_impl(
                 softening_kernel=softening_kernel,
                 G=g_const,
                 compute_potential=False,
+                target_softening_sq=flat_target_soft_sq_base,
+                source_softening_sq=flat_src_soft_sq,
+                softening_combine=softening_combine,
             )
             tile_acc = jnp.sum(
                 pair_acc.reshape((leaf_batch, slot_tile, target_leaf_size, 3)),
@@ -424,6 +448,7 @@ def _compute_leaf_p2p_prepared_large_n_self_only_with_potential_impl(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
 ) -> Tuple[Array, Array]:
     """Self-leaf accel + potential portion of the large-N kernel.
 
@@ -470,6 +495,7 @@ def _compute_leaf_p2p_prepared_large_n_self_only_with_potential_impl(
     g_const = jnp.asarray(G, dtype=dtype)
     accelerations = jnp.zeros_like(positions)
     potentials = jnp.zeros(positions.shape[:1], dtype=dtype)
+    leaf_soft_sq = softening_sq[leaf_particle_idx] if softening_sq.ndim == 1 else None
     self_accel, self_pot = _self_contributions(
         leaf_positions,
         leaf_masses,
@@ -478,6 +504,8 @@ def _compute_leaf_p2p_prepared_large_n_self_only_with_potential_impl(
         softening_kernel=softening_kernel,
         G=g_const,
         compute_potential=True,
+        leaf_softening_sq=leaf_soft_sq,
+        softening_combine=softening_combine,
     )
     acc = _scatter_contributions(
         accelerations,
@@ -512,6 +540,7 @@ def _radix_fast_lane_pairs_pallas(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     compute_potential: Literal[False],
     num_warps: Optional[int] = ...,
     num_stages: int = ...,
@@ -532,6 +561,7 @@ def _radix_fast_lane_pairs_pallas(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     compute_potential: Literal[True],
     num_warps: Optional[int] = ...,
     num_stages: int = ...,
@@ -552,6 +582,7 @@ def _radix_fast_lane_pairs_pallas(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     compute_potential: bool,
     num_warps: Optional[int] = None,
     num_stages: int = 1,
@@ -639,6 +670,12 @@ def _radix_fast_lane_pairs_pallas(
     src_pos = positions[safe_source_ids]
     src_mass = masses[safe_source_ids]
     src_mask_flat = jnp.reshape(source_particle_mask, (num_target_leaves, num_sources))
+    if softening_sq.ndim == 1:
+        tgt_soft_sq = softening_sq[safe_target_ids]
+        src_soft_sq = softening_sq[safe_source_ids]
+    else:
+        tgt_soft_sq = None
+        src_soft_sq = None
 
     out = nearfield_fused_leaf_pallas(
         tgt_pos,
@@ -653,6 +690,9 @@ def _radix_fast_lane_pairs_pallas(
         num_stages=num_stages,
         target_subtile=target_subtile,
         interpret=interpret,
+        target_softening_sq=tgt_soft_sq,
+        source_softening_sq=src_soft_sq,
+        softening_combine=softening_combine,
     )
 
     pair_acc = _scatter_contributions(
@@ -686,6 +726,7 @@ def _radix_fast_lane_prepacked_pallas(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     compute_potential: Literal[False],
     num_warps: Optional[int] = ...,
     num_stages: int = ...,
@@ -708,6 +749,7 @@ def _radix_fast_lane_prepacked_pallas(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     compute_potential: Literal[True],
     num_warps: Optional[int] = ...,
     num_stages: int = ...,
@@ -730,6 +772,7 @@ def _radix_fast_lane_prepacked_pallas(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     compute_potential: bool,
     num_warps: Optional[int] = None,
     num_stages: int = 1,
@@ -824,14 +867,18 @@ def _radix_fast_lane_prepacked_pallas(
     # centrally concentrated distribution is num_leaves-1, and one serial warp
     # over it bounded the whole kernel from below (19 ms at 200k, 38 at 400k).
     source_chunk = _env_int("JACCPOT_NEARFIELD_LEAFPAIR_SOURCE_CHUNK", 64)
+    soft_for_kernel = (
+        softening_sq[leaf_particle_idx] if softening_sq.ndim == 1 else softening_sq
+    )
     out = nearfield_leafpair_pallas(
         leaf_positions,
         leaf_masses,
         leaf_mask,
         source_leaf_ids_flat,
         source_valid_flat,
-        softening_sq=softening_sq,
+        softening_sq=soft_for_kernel,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
         G=g_const,
         num_warps=num_warps,
         num_stages=num_stages,
@@ -1200,7 +1247,7 @@ def _leaf_layout_gather_bwd(residual, g):
 _leaf_layout_gather.defvjp(_leaf_layout_gather_fwd, _leaf_layout_gather_bwd)
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(9, 10, 11, 12, 13, 14, 15, 16, 17))
+@partial(jax.custom_vjp, nondiff_argnums=(9, 10, 11, 12, 13, 14, 15, 16, 17, 18))
 @jaxtyped(typechecker=beartype)
 def _radix_fast_lane_prepacked_accel_cvjp(
     leaf_positions: Float[Array, "leaves w 3"],
@@ -1221,6 +1268,7 @@ def _radix_fast_lane_prepacked_accel_cvjp(
     rev_skip_empty: bool,
     rev_tiers: Optional[Tuple[Tuple[Tuple[int, ...], int], ...]],
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
 ) -> Array:
     """Differentiable prepacked-lane near field: Pallas forward, tiled-twin reverse.
 
@@ -1313,6 +1361,7 @@ def _radix_fast_lane_prepacked_accel_cvjp(
         G=G,
         softening_sq=softening_sq,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
         compute_potential=False,
         num_warps=num_warps,
         num_stages=num_stages,
@@ -1398,6 +1447,7 @@ def _radix_fast_lane_prepacked_accel_fwd(
     rev_skip_empty: bool,
     rev_tiers: Optional[Tuple[Tuple[Tuple[int, ...], int], ...]],
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
 ) -> Tuple[Array, _LeafPairReverseResidual]:
     out = _radix_fast_lane_prepacked_accel_cvjp(
         leaf_positions,
@@ -1418,6 +1468,7 @@ def _radix_fast_lane_prepacked_accel_fwd(
         rev_skip_empty,
         rev_tiers,
         softening_kernel,
+        softening_combine,
     )
     residual = (
         leaf_positions,
@@ -1446,6 +1497,7 @@ def _radix_fast_lane_prepacked_accel_bwd(
     rev_skip_empty: bool,
     rev_tiers: Optional[Tuple[Tuple[Tuple[int, ...], int], ...]],
     softening_kernel: Optional[str],
+    softening_combine: Optional[str],
     residual: _LeafPairReverseResidual,
     cotangent: Float[Array, "n 3"],
 ) -> Tuple[Array, ...]:
@@ -1468,6 +1520,7 @@ def _radix_fast_lane_prepacked_accel_bwd(
     # are tile-bounded transients and the memory is O(N) -- which is what makes
     # galaxy-scale gradients reachable. ``jax.vjp`` of the twin remains the
     # correctness oracle in tests/unit/test_custom_vjp_parity.py.
+    per_particle_soft = softening_sq.ndim == 2
     leaf_positions_bar, leaf_masses_bar, softening_bar, g_bar = (
         _leafpair_accel_analytic_vjp(
             leaf_positions,
@@ -1477,8 +1530,14 @@ def _radix_fast_lane_prepacked_accel_bwd(
             jnp.round(source_leaf_ids_f).astype(INDEX_DTYPE),
             source_valid_f > 0.5,
             cotangent,
-            softening_sq=softening_sq,
+            softening_sq=(
+                jnp.asarray(0.0, dtype=leaf_positions.dtype)
+                if per_particle_soft
+                else softening_sq
+            ),
             softening_kernel=softening_kernel,
+            leaf_softening_sq=(softening_sq if per_particle_soft else None),
+            softening_combine=softening_combine,
             G=G,
             leaf_batch=int(rev_leaf_batch),
             slot_tile=int(rev_block_tile),
@@ -1538,6 +1597,20 @@ def _csr_near_layout(leaf_ranges: Any) -> str:
     return layout
 
 
+def _resolve_softening_sq(
+    softening: Union[float, Array],
+    softening_sq: Optional[Union[float, Array]],
+    dtype: Any,
+) -> Array:
+    """Resolve squared softening as scalar ``()`` or per-particle ``(N,)`` array."""
+    if softening_sq is not None:
+        return jnp.asarray(softening_sq, dtype=dtype)
+    if isinstance(softening, Real):
+        return jnp.asarray(float(softening) ** 2, dtype=dtype)
+    soft_arr = jnp.asarray(softening, dtype=dtype)
+    return soft_arr * soft_arr
+
+
 def _csr_direct_near(
     positions: Array,
     masses: Array,
@@ -1548,6 +1621,7 @@ def _csr_direct_near(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str],
+    softening_combine: Optional[str] = None,
     want_potential: bool,
     want_force_scale: bool,
     differentiable: bool,
@@ -1621,6 +1695,7 @@ def _csr_direct_near(
         leaf_width=int(leaf_width),
         softening_sq=softening_sq,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
         G=jnp.asarray(G, dtype=dtype),
         chunk=chunk,
         num_warps=(pallas_num_warps if pallas_num_warps > 0 else None),
@@ -1675,9 +1750,10 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
     masses_sorted: Float[Array, "n"],
     payload: Any,
     G: Union[float, Array] = ...,
-    softening: float = ...,
+    softening: Union[float, Array] = ...,
     softening_sq: Optional[Union[float, Array]] = ...,
     softening_kernel: Optional[str] = ...,
+    softening_combine: Optional[str] = ...,
     return_potential: Literal[False] = ...,
     use_pallas: bool = ...,
     differentiable: bool = ...,
@@ -1695,9 +1771,10 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
     masses_sorted: Float[Array, "n"],
     payload: Any,
     G: Union[float, Array] = ...,
-    softening: float = ...,
+    softening: Union[float, Array] = ...,
     softening_sq: Optional[Union[float, Array]] = ...,
     softening_kernel: Optional[str] = ...,
+    softening_combine: Optional[str] = ...,
     return_potential: Literal[False] = ...,
     use_pallas: bool = ...,
     differentiable: bool = ...,
@@ -1715,9 +1792,10 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
     masses_sorted: Float[Array, "n"],
     payload: Any,
     G: Union[float, Array] = ...,
-    softening: float = ...,
+    softening: Union[float, Array] = ...,
     softening_sq: Optional[Union[float, Array]] = ...,
     softening_kernel: Optional[str] = ...,
+    softening_combine: Optional[str] = ...,
     return_potential: Literal[True],
     use_pallas: bool = ...,
     differentiable: bool = ...,
@@ -1735,9 +1813,10 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
     masses_sorted: Float[Array, "n"],
     payload: Any,
     G: Union[float, Array] = 1.0,
-    softening: float = 0.0,
+    softening: Union[float, Float[Array, ""], Float[Array, "n"]] = 0.0,
     softening_sq: Optional[Union[float, Array]] = None,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     return_potential: bool = False,
     use_pallas: bool = False,
     differentiable: bool = False,
@@ -1841,8 +1920,10 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
     # lane's traced ForceParams): the direct layout then runs under its custom_vjp,
     # so jax.grad in G and the softening at a fixed topology reaches its reverse.
     # Python floats are the literals of the default programs, which stay as they are.
-    array_params = not isinstance(G, Real) or (
-        softening_sq is not None and not isinstance(softening_sq, Real)
+    array_params = (
+        not isinstance(G, Real)
+        or not isinstance(softening, Real)
+        or (softening_sq is not None and not isinstance(softening_sq, Real))
     )
     if reverse_options is None:
         from jaccpot.runtime.grad_options import resolve_grad_options
@@ -1946,19 +2027,23 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
             leaf_ranges,
             leaf_width=int(target_particle_ids.shape[1]),
             G=G,
-            softening_sq=jnp.asarray(
-                float(softening) ** 2 if softening_sq is None else softening_sq,
-                dtype=positions.dtype,
+            softening_sq=_resolve_softening_sq(
+                softening, softening_sq, positions.dtype
             ),
             softening_kernel=softening_kernel,
+            softening_combine=softening_combine,
             want_potential=want_potential,
             want_force_scale=want_force_scale,
             differentiable=True,
         )
 
+    softening_sq = _resolve_softening_sq(softening, softening_sq, positions.dtype)
+    per_particle_soft = softening_sq.ndim == 1
+
     safe_target_particle_ids = jnp.where(target_particle_mask, target_particle_ids, 0)
     leaf_positions = positions[safe_target_particle_ids]
     leaf_masses = masses[safe_target_particle_ids]
+    leaf_soft_sq = softening_sq[safe_target_particle_ids] if per_particle_soft else None
     leaf_mask = target_particle_mask
     leaf_particle_idx = safe_target_particle_ids
     if differentiable and not _forward_mode():
@@ -1972,15 +2057,15 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
                 positions, safe_target_particle_ids, inverse
             )
             leaf_masses = _leaf_layout_gather(masses, safe_target_particle_ids, inverse)
+            if per_particle_soft:
+                leaf_soft_sq = _leaf_layout_gather(
+                    softening_sq, safe_target_particle_ids, inverse
+                )
 
     diag_mode = _large_n_nearfield_diag_mode()
     if diag_mode == "zero":
         return _zeros_result()
 
-    softening_sq = jnp.asarray(
-        float(softening) ** 2 if softening_sq is None else softening_sq,
-        dtype=positions.dtype,
-    )
     self_acc = jnp.zeros_like(positions)
     self_pot = jnp.zeros(positions.shape[:1], dtype=dtype)
     pallas_num_warps = _env_int("JACCPOT_NEARFIELD_PALLAS_NUM_WARPS", 0)
@@ -2000,8 +2085,9 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
             leaf_particle_idx,
             positions,
             G=G,
-            softening_sq=softening_sq,
+            softening_sq=(leaf_soft_sq if per_particle_soft else softening_sq),
             softening_kernel=softening_kernel,
+            softening_combine=softening_combine,
             compute_potential=want_potential,
             num_warps=(pallas_num_warps if pallas_num_warps > 0 else None),
             num_stages=pallas_num_stages,
@@ -2023,6 +2109,7 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
                 G=G,
                 softening_sq=softening_sq,
                 softening_kernel=softening_kernel,
+                softening_combine=softening_combine,
             )
         else:
             self_acc = _compute_leaf_p2p_prepared_large_n_self_only_impl(
@@ -2034,6 +2121,7 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
                 G=G,
                 softening_sq=softening_sq,
                 softening_kernel=softening_kernel,
+                softening_combine=softening_combine,
             )
     if diag_mode == "self_only":
         if want_potential:
@@ -2060,6 +2148,7 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
                 G=G,
                 softening_sq=softening_sq,
                 softening_kernel=softening_kernel,
+                softening_combine=softening_combine,
                 want_potential=want_potential,
                 want_force_scale=want_force_scale,
                 differentiable=differentiable or array_params,
@@ -2087,6 +2176,7 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
         table = build_leafpair_chunk_table(
             offsets, counts, chunk=chunk, capacity=capacity
         )
+        csr_soft_sq = leaf_soft_sq if per_particle_soft else softening_sq
         if differentiable:
             _refuse_forward_mode("the CSR near field's table layout")
             # Positional (a custom_vjp primal), so the trailing defaults are easy to
@@ -2099,7 +2189,7 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
                 leaf_mask,
                 nbr_leaf,
                 table,
-                softening_sq,
+                csr_soft_sq,
                 jnp.asarray(G, dtype=dtype),
                 chunk,
                 (pallas_num_warps if pallas_num_warps > 0 else None),
@@ -2110,6 +2200,7 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
                 True,
                 None,  # num_target_leaves: single-tree lane, targets == the pool
                 softening_kernel,
+                softening_combine,
             )
         else:
             out = nearfield_leafpair_csr_pallas(
@@ -2118,8 +2209,9 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
                 leaf_mask,
                 nbr_leaf,
                 table,
-                softening_sq=softening_sq,
+                softening_sq=csr_soft_sq,
                 softening_kernel=softening_kernel,
+                softening_combine=softening_combine,
                 G=jnp.asarray(G, dtype=dtype),
                 chunk=chunk,
                 num_warps=(pallas_num_warps if pallas_num_warps > 0 else None),
@@ -2153,6 +2245,7 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
             G=G,
             softening_sq=softening_sq,
             softening_kernel=softening_kernel,
+            softening_combine=softening_combine,
             compute_potential=want_potential,
             num_warps=(pallas_num_warps if pallas_num_warps > 0 else None),
             num_stages=pallas_num_stages,
@@ -2177,6 +2270,7 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
         )
 
         if pallas_prepacked:
+            prepacked_soft_sq = leaf_soft_sq if per_particle_soft else softening_sq
             if differentiable and not want_potential:
                 _refuse_forward_mode("the prepacked rectangle near-field lane")
                 # Differentiable prepacked lane: the SAME Pallas forward wrapped in
@@ -2212,7 +2306,7 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
                     source_valid_mask_padded.astype(dtype),
                     leaf_mask.astype(dtype),
                     leaf_particle_idx.astype(dtype),
-                    softening_sq,
+                    prepacked_soft_sq,
                     jnp.asarray(G, dtype=dtype),
                     (pallas_num_warps if pallas_num_warps > 0 else None),
                     pallas_num_stages,
@@ -2223,6 +2317,7 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
                     bool(reverse_options.skip_empty_tiles),
                     rev_tiers,
                     softening_kernel,
+                    softening_combine,
                 )
             prepacked_result = _radix_fast_lane_prepacked_pallas(
                 source_leaf_ids_padded,
@@ -2233,8 +2328,9 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
                 leaf_particle_idx,
                 positions,
                 G=G,
-                softening_sq=softening_sq,
+                softening_sq=prepacked_soft_sq,
                 softening_kernel=softening_kernel,
+                softening_combine=softening_combine,
                 compute_potential=want_potential,
                 num_warps=(pallas_num_warps if pallas_num_warps > 0 else None),
                 num_stages=pallas_num_stages,
@@ -2287,6 +2383,7 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
                 G=G,
                 softening_sq=softening_sq,
                 softening_kernel=softening_kernel,
+                softening_combine=softening_combine,
                 target_leaf_batch_size=int(payload.batch_tile_t),
                 target_block_tile_size=int(fallback_block_tile_size),
                 target_block_tile_scan_unroll=int(tile_scan_unroll),
@@ -2320,6 +2417,7 @@ def compute_leaf_p2p_accelerations_radix_fast_lane(
         G=G,
         softening_sq=softening_sq,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
         target_leaf_batch_size=int(payload.batch_tile_t),
         source_slot_tile_size=int(source_slot_tile_size),
         source_slot_scan_unroll=int(source_slot_scan_unroll),
@@ -2335,9 +2433,10 @@ def compute_leaf_p2p_accelerations_radix_payload_pairs_only(
     masses_sorted: Float[Array, "n"],
     payload: Any,
     G: Union[float, Array] = 1.0,
-    softening: float = 0.0,
+    softening: Union[float, Float[Array, ""], Float[Array, "n"]] = 0.0,
     softening_sq: Optional[Union[float, Array]] = None,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     use_pallas: bool = False,
 ) -> Array:
     """Evaluate payload pair contributions without intra-leaf self work.
@@ -2397,10 +2496,7 @@ def compute_leaf_p2p_accelerations_radix_payload_pairs_only(
     if int(target_particle_ids.size) == 0 or int(source_particle_ids.size) == 0:
         return jnp.zeros_like(positions)
 
-    softening_sq = jnp.asarray(
-        float(softening) ** 2 if softening_sq is None else softening_sq,
-        dtype=positions.dtype,
-    )
+    softening_sq = _resolve_softening_sq(softening, softening_sq, positions.dtype)
     if bool(use_pallas):
         from jaccpot.pallas.nearfield_fused_leaf import (
             pallas_nearfield_fused_supported,
@@ -2418,6 +2514,7 @@ def compute_leaf_p2p_accelerations_radix_payload_pairs_only(
                 G=G,
                 softening_sq=softening_sq,
                 softening_kernel=softening_kernel,
+                softening_combine=softening_combine,
                 compute_potential=False,
                 num_warps=(_env_int("JACCPOT_NEARFIELD_PALLAS_NUM_WARPS", 0) or None),
                 num_stages=max(1, _env_int("JACCPOT_NEARFIELD_PALLAS_NUM_STAGES", 1)),
@@ -2448,6 +2545,7 @@ def compute_leaf_p2p_accelerations_radix_payload_pairs_only(
         G=G,
         softening_sq=softening_sq,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
         target_leaf_batch_size=int(payload.batch_tile_t),
         source_slot_tile_size=int(source_slot_tile_size),
         source_slot_scan_unroll=int(source_slot_scan_unroll),

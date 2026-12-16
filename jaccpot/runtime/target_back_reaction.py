@@ -770,6 +770,12 @@ def evaluate_back_reaction(
             "mac_type='dehnen_error': the inner walk needs the points' force scale"
         )
     _check_groups(plan, groups)
+    if softening is None and getattr(engine, "has_per_particle_softening", False):
+        raise NotImplementedError(
+            "evaluate_back_reaction does not yet combine per-particle source "
+            "softenings; pass an explicit scalar softening=... for external "
+            "target points."
+        )
     eps = float(engine.softening) if softening is None else float(softening)
     act = None if point_mask is None else jnp.asarray(point_mask, bool)
     q = int(plan.mp_order)

@@ -52,17 +52,27 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
 SofteningKernel = Literal["ferrers3", "wendland_c2", "plummer"]
 
+#: Pairwise combining rule for per-particle softening lengths.
+SofteningCombine = Literal["max", "mean"]
+
 #: The kernel every entry point uses when none is named.
 DEFAULT_SOFTENING_KERNEL: SofteningKernel = "ferrers3"
 
 #: Every accepted kernel name.
 SOFTENING_KERNELS: tuple[SofteningKernel, ...] = ("ferrers3", "wendland_c2", "plummer")
+
+#: Default pairwise combining rule for per-particle softening.
+DEFAULT_SOFTENING_COMBINE: SofteningCombine = "max"
+
+#: Every accepted pairwise softening combining rule.
+SOFTENING_COMBINES: tuple[SofteningCombine, ...] = ("max", "mean")
 
 #: ``h / eps`` for equal central potential (``psi(0)``); 0 for Plummer, which has
 #: no compact support.
@@ -414,17 +424,399 @@ def masked_pair_factors(
     return g, psi, dg
 
 
+def resolve_softening_combine(combine: Optional[str]) -> SofteningCombine:
+    """Validate a pairwise softening combining rule; ``None`` gives ``"max"``.
+
+    Parameters
+    ----------
+    combine : Optional[str]
+        One of :data:`SOFTENING_COMBINES` (case-insensitive), or ``None``.
+
+    Returns
+    -------
+    SofteningCombine
+        The canonical combining rule name.
+
+    Raises
+    ------
+    ValueError
+        For any other name.
+    """
+    if combine is None:
+        return DEFAULT_SOFTENING_COMBINE
+    name = str(combine).strip().lower()
+    if name not in SOFTENING_COMBINES:
+        raise ValueError(
+            f"softening_combine={combine!r}; expected one of {SOFTENING_COMBINES}"
+        )
+    return name  # type: ignore[return-value]
+
+
+def is_per_particle_softening(softening: Any) -> bool:
+    """Return whether ``softening`` is a 1D per-particle array.
+
+    Parameters
+    ----------
+    softening : Any
+        Scalar float/0-d array, or 1D array of shape ``(N,)``.
+
+    Returns
+    -------
+    bool
+        ``True`` if ``softening`` is a 1D array, ``False`` if scalar.
+
+    Raises
+    ------
+    ValueError
+        If ``softening`` has rank >= 2.
+    """
+    if isinstance(softening, (int, float, np.number)):
+        return False
+    ndim = int(jnp.ndim(softening))
+    if ndim == 0:
+        return False
+    if ndim == 1:
+        return True
+    raise ValueError(
+        "softening must be a scalar or a 1D array of shape (N,), "
+        f"got shape {tuple(jnp.shape(softening))}"
+    )
+
+
+def validate_softening(softening: Any, num_particles: Optional[int] = None) -> bool:
+    """Validate scalar or 1D per-particle softening and return whether it is 1D.
+
+    Parameters
+    ----------
+    softening : Any
+        Scalar or 1D per-particle Plummer-equivalent softening length.
+    num_particles : Optional[int]
+        If given and ``softening`` is 1D, require ``softening.shape == (N,)``.
+
+    Returns
+    -------
+    bool
+        ``True`` if per-particle (1D), ``False`` if scalar.
+
+    Raises
+    ------
+    ValueError
+        If the rank is invalid, length mismatches ``num_particles``, or a
+        concrete value is negative.
+    """
+    per_particle = is_per_particle_softening(softening)
+    if per_particle and num_particles is not None:
+        shape = tuple(jnp.shape(softening))
+        if shape != (int(num_particles),):
+            raise ValueError(
+                f"per-particle softening must have shape ({int(num_particles)},), "
+                f"got {shape}"
+            )
+    if isinstance(softening, (int, float, np.number)):
+        if float(softening) < 0.0:
+            raise ValueError(f"softening must be >= 0, got {softening!r}")
+    elif not isinstance(softening, jax.core.Tracer):
+        arr = np.asarray(softening)
+        if arr.size > 0 and bool(np.any(arr < 0.0)):
+            raise ValueError("softening entries must be >= 0")
+    return per_particle
+
+
+def softening_max_scalar(softening: Any) -> float:
+    """Return the scalar maximum softening length (for walk separation floors).
+
+    Parameters
+    ----------
+    softening : Any
+        Scalar or concrete 1D per-particle softening array.
+
+    Returns
+    -------
+    float
+        ``float(softening)`` if scalar, or ``float(max(softening))`` if 1D.
+
+    Raises
+    ------
+    ValueError
+        If ``softening`` has rank >= 2.
+    """
+    if not is_per_particle_softening(softening):
+        return float(softening)
+    arr = np.asarray(softening)
+    if arr.size == 0:
+        return 0.0
+    return float(np.max(arr))
+
+
+def softening_from_species(
+    species: Any,
+    species_softening: Any,
+    *,
+    dtype: Any = None,
+) -> Any:
+    """Build a per-particle ``(N,)`` softening array from integer species IDs.
+
+    Parameters
+    ----------
+    species : Any
+        1D integer array of shape ``(N,)`` indexing into ``species_softening``.
+    species_softening : Any
+        1D non-negative softening lengths of shape ``(S,)``, one per species.
+    dtype : Any
+        Output floating dtype; ``None`` keeps ``species_softening``'s dtype.
+
+    Returns
+    -------
+    Any
+        ``(N,)`` JAX array of per-particle Plummer-equivalent softening lengths.
+
+    Raises
+    ------
+    ValueError
+        If ``species`` or ``species_softening`` is not 1D, if concrete softening
+        values are negative, or if concrete species IDs are out of range.
+    """
+    sp = jnp.asarray(species)
+    table = jnp.asarray(species_softening, dtype=dtype)
+    if sp.ndim != 1:
+        raise ValueError(f"species must be 1D, got shape {sp.shape}")
+    if table.ndim != 1 or table.shape[0] == 0:
+        raise ValueError(
+            f"species_softening must be non-empty 1D, got shape {table.shape}"
+        )
+    if not isinstance(table, jax.core.Tracer):
+        if bool(np.any(np.asarray(table) < 0.0)):
+            raise ValueError("species_softening entries must be >= 0")
+    if not isinstance(sp, jax.core.Tracer):
+        sp_np = np.asarray(sp)
+        if not np.issubdtype(sp_np.dtype, np.integer):
+            raise ValueError(f"species must have integer dtype, got {sp_np.dtype}")
+        if sp_np.size > 0 and (
+            int(np.min(sp_np)) < 0 or int(np.max(sp_np)) >= int(table.shape[0])
+        ):
+            raise ValueError(
+                f"species indices out of bounds for {table.shape[0]} species"
+            )
+    return table[sp]
+
+
+def per_particle_softening_params(
+    kernel: Optional[str],
+    softening: Any,
+    combine: Optional[str] = None,
+    dtype: Any = None,
+) -> Any:
+    """Pack 1D per-particle softening lengths into an ``(N, 2)`` kernel table.
+
+    For ``combine="max"``, column 0 is ``p0_i`` (``eps_i^2`` or ``h_i^2``) and
+    column 1 is ``p1_i`` (``0``, ``1/max(h_i^2, tiny)``, or ``1/max(h_i, sqrt(tiny))``),
+    so pair combining needs zero divisions inside the pair loop
+    (``p0_ij = max(p0_i, p0_j)``, ``p1_ij = min(p1_i, p1_j)``).
+    For ``combine="mean"``, column 0 is the linear length ``L_i`` (``eps_i`` for
+    Plummer, ``h_i = k * eps_i`` for compact kernels) and column 1 is ``0``.
+
+    Parameters
+    ----------
+    kernel : Optional[str]
+        A kernel name (:data:`SOFTENING_KERNELS`).
+    softening : Any
+        1D ``(N,)`` Plummer-equivalent softening lengths.
+    combine : Optional[str]
+        Pairwise combining rule (``"max"`` or ``"mean"``).
+    dtype : Any
+        Output dtype; ``None`` keeps ``softening``'s dtype.
+
+    Returns
+    -------
+    Any
+        ``(N, 2)`` JAX array of per-particle parameters.
+    """
+    name = resolve_softening_kernel(kernel)
+    rule = resolve_softening_combine(combine)
+    eps = jnp.asarray(softening, dtype=dtype)
+    if rule == "mean":
+        length = (
+            eps
+            if name == "plummer"
+            else jnp.asarray(_SUPPORT_FACTOR[name], dtype=eps.dtype) * eps
+        )
+        return jnp.stack([length, jnp.zeros_like(length)], axis=-1)
+    if name == "plummer":
+        return jnp.stack([eps * eps, jnp.zeros_like(eps)], axis=-1)
+    h = jnp.asarray(_SUPPORT_FACTOR[name], dtype=eps.dtype) * eps
+    tiny = jnp.asarray(jnp.finfo(eps.dtype).tiny, dtype=eps.dtype)
+    if name == "ferrers3":
+        return jnp.stack([h * h, 1.0 / jnp.maximum(h * h, tiny)], axis=-1)
+    return jnp.stack([h * h, 1.0 / jnp.maximum(h, jnp.sqrt(tiny))], axis=-1)
+
+
+def per_particle_softening_params_from_sq(
+    kernel: Optional[str],
+    softening_sq: Any,
+    combine: Optional[str] = None,
+    dtype: Any = None,
+) -> Any:
+    """:func:`per_particle_softening_params` from squared softening ``(N,)``.
+
+    For ``combine="max"`` and ``"plummer"`` or ``"ferrers3"``, no square root is
+    taken; ``"wendland_c2"`` uses ``rsqrt``; ``combine="mean"`` takes ``sqrt``
+    once in ``O(N)``.
+
+    Parameters
+    ----------
+    kernel : Optional[str]
+        A kernel name.
+    softening_sq : Any
+        1D ``(N,)`` squared Plummer-equivalent softening lengths.
+    combine : Optional[str]
+        Pairwise combining rule (``"max"`` or ``"mean"``).
+    dtype : Any
+        Output dtype; ``None`` keeps ``softening_sq``'s dtype.
+
+    Returns
+    -------
+    Any
+        ``(N, 2)`` JAX array of per-particle parameters.
+    """
+    name = resolve_softening_kernel(kernel)
+    rule = resolve_softening_combine(combine)
+    sq = jnp.asarray(softening_sq, dtype=dtype)
+    if rule == "mean":
+        eps = jnp.sqrt(jnp.maximum(sq, jnp.zeros_like(sq)))
+        return per_particle_softening_params(name, eps, combine="mean", dtype=sq.dtype)
+    if name == "plummer":
+        return jnp.stack([sq, jnp.zeros_like(sq)], axis=-1)
+    k = _SUPPORT_FACTOR[name]
+    h2 = jnp.asarray(k * k, dtype=sq.dtype) * sq
+    tiny = jnp.asarray(jnp.finfo(sq.dtype).tiny, dtype=sq.dtype)
+    if name == "ferrers3":
+        return jnp.stack([h2, 1.0 / jnp.maximum(h2, tiny)], axis=-1)
+    return jnp.stack([h2, lax.rsqrt(jnp.maximum(h2, tiny))], axis=-1)
+
+
+def combine_pair_softening_params(
+    p0_i: Any,
+    p1_i: Any,
+    p0_j: Any,
+    p1_j: Any,
+    kernel: Optional[str],
+    combine: Optional[str] = None,
+    *,
+    xp: Any = jnp,
+) -> tuple[Any, Any]:
+    """Combine per-particle softening parameters for target ``i`` and source ``j``.
+
+    Branch-free and elementwise so it runs unchanged inside Pallas kernels, XLA,
+    and NumPy. ``kernel`` and ``combine`` are static.
+
+    Parameters
+    ----------
+    p0_i : Any
+        Target column 0 from :func:`per_particle_softening_params`.
+    p1_i : Any
+        Target column 1 from :func:`per_particle_softening_params`.
+    p0_j : Any
+        Source column 0 from :func:`per_particle_softening_params`.
+    p1_j : Any
+        Source column 1 from :func:`per_particle_softening_params`.
+    kernel : Optional[str]
+        A kernel name (static).
+    combine : Optional[str]
+        Combining rule ``"max"`` or ``"mean"`` (static).
+    xp : Any
+        ``jax.numpy`` (default) or ``numpy``.
+
+    Returns
+    -------
+    tuple[Any, Any]
+        ``(p0_ij, p1_ij)`` ready to pass to :func:`pair_factors` or
+        :func:`masked_pair_factors`.
+    """
+    name = resolve_softening_kernel(kernel)
+    rule = resolve_softening_combine(combine)
+    if rule == "max":
+        p0_ij = xp.maximum(p0_i, p0_j)
+        if name == "plummer":
+            return p0_ij, 0.0
+        return p0_ij, xp.minimum(p1_i, p1_j)
+    length_ij = 0.5 * (p0_i + p0_j)
+    p0_ij = length_ij * length_ij
+    if name == "plummer":
+        return p0_ij, 0.0
+    tiny_val = float(np.finfo(p0_ij.dtype).tiny)
+    if name == "ferrers3":
+        p1_ij = 1.0 / xp.maximum(p0_ij, tiny_val)
+    else:
+        p1_ij = 1.0 / xp.maximum(length_ij, float(np.sqrt(tiny_val)))
+    return p0_ij, p1_ij
+
+
+def pair_softening_sq_weights(
+    p0_i: Any,
+    p0_j: Any,
+    combine: Optional[str] = None,
+    *,
+    xp: Any = jnp,
+) -> tuple[Any, Any]:
+    """Chain-rule weights ``(d(eps_ij^2)/d(eps_i^2), d(eps_ij^2)/d(eps_j^2))``.
+
+    For ``"max"``, routes the full cotangent to the larger particle and splits
+    50/50 at exact ties ``p0_i == p0_j`` (matching JAX's subgradient of
+    ``maximum`` and summing to the scalar softening derivative at uniform
+    softening). For ``"mean"``, uses ``L_ij / (2 L_i)`` (guarded at ``L_i == 0``).
+
+    Parameters
+    ----------
+    p0_i : Any
+        Target column 0 from :func:`per_particle_softening_params`.
+    p0_j : Any
+        Source column 0 from :func:`per_particle_softening_params`.
+    combine : Optional[str]
+        Combining rule ``"max"`` or ``"mean"`` (static).
+    xp : Any
+        ``jax.numpy`` (default) or ``numpy``.
+
+    Returns
+    -------
+    tuple[Any, Any]
+        ``(w_i, w_j)`` broadcastable to the pair tile.
+    """
+    rule = resolve_softening_combine(combine)
+    if rule == "max":
+        w_i = xp.where(p0_i > p0_j, 1.0, xp.where(p0_i == p0_j, 0.5, 0.0))
+        w_j = 1.0 - w_i
+        return w_i, w_j
+    length_ij = 0.5 * (p0_i + p0_j)
+    pos_i = p0_i > 0.0
+    pos_j = p0_j > 0.0
+    w_i = xp.where(pos_i, length_ij / xp.where(pos_i, 2.0 * p0_i, 1.0), 0.0)
+    w_j = xp.where(pos_j, length_ij / xp.where(pos_j, 2.0 * p0_j, 1.0), 0.0)
+    return w_i, w_j
+
+
 __all__ = [
+    "DEFAULT_SOFTENING_COMBINE",
     "DEFAULT_SOFTENING_KERNEL",
+    "SOFTENING_COMBINES",
     "SOFTENING_KERNELS",
+    "SofteningCombine",
     "SofteningKernel",
+    "combine_pair_softening_params",
+    "is_per_particle_softening",
     "masked_pair_factors",
     "pair_factors",
     "pair_softening_sq_derivative",
+    "pair_softening_sq_weights",
+    "per_particle_softening_params",
+    "per_particle_softening_params_from_sq",
+    "resolve_softening_combine",
     "resolve_softening_kernel",
+    "softening_from_species",
+    "softening_max_scalar",
     "softening_params",
     "softening_params_from_sq",
     "softening_params_np",
     "support_factor",
     "support_radius",
+    "validate_softening",
 ]

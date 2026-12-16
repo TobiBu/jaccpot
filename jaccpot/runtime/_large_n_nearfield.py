@@ -25,6 +25,7 @@ from jaccpot.nearfield.near_field import (
     prepare_bucketed_scatter_schedules_from_groups,
     prepare_leaf_neighbor_pairs,
 )
+from jaccpot.softening import is_per_particle_softening
 
 from ._large_n_types import LargeNExecutionConfig, LargeNPreparedState
 from ._nearfield_cache import NearfieldPrecomputeArtifacts
@@ -612,7 +613,7 @@ def evaluate_large_n_nearfield_fast_lane(
         raise ValueError("return_potential and return_force_scale are exclusive")
     # the engine's own parameters unless overridden (the fused lane's force params)
     g_value = getattr(fmm, "G") if G is None else G
-    soft_kw = {} if softening_sq is None else {"softening_sq": softening_sq}
+    softening_combine = getattr(fmm, "softening_combine", None)
     use_pallas = bool(getattr(fmm, "use_pallas", False))
     # Resolve once: every read below goes through these, never through the state,
     # so a live-input gradient evaluation cannot silently pick up frozen arrays
@@ -621,6 +622,20 @@ def evaluate_large_n_nearfield_fast_lane(
         state.positions_sorted if positions_sorted is None else positions_sorted
     )
     live_masses = state.masses_sorted if masses_sorted is None else masses_sorted
+    if softening_sq is not None:
+        base_softening: Union[float, Array] = 0.0
+        soft_kw: dict[str, Any] = {"softening_sq": softening_sq}
+    elif state.softening_sorted is not None:
+        base_softening = state.softening_sorted
+        soft_kw = {}
+    elif is_per_particle_softening(getattr(fmm, "softening")):
+        base_softening = jnp.asarray(
+            getattr(fmm, "softening"), dtype=live_positions.dtype
+        )[jnp.asarray(state.tree.particle_indices, dtype=INDEX_DTYPE)]
+        soft_kw = {}
+    else:
+        base_softening = float(getattr(fmm, "softening"))
+        soft_kw = {}
 
     if bool(return_potential):
         # Fused Pallas potential fast lane: only for the clean case with no
@@ -659,9 +674,10 @@ def evaluate_large_n_nearfield_fast_lane(
                     masses_sorted=live_masses,
                     payload=state.radix_fast_payload,
                     G=g_value,
-                    softening=float(getattr(fmm, "softening")),
+                    softening=base_softening,
                     **soft_kw,
                     softening_kernel=getattr(fmm, "softening_kernel", None),
+                    softening_combine=softening_combine,
                     return_potential=True,
                     use_pallas=True,
                     neighbor_list=state.neighbor_list,
@@ -675,17 +691,23 @@ def evaluate_large_n_nearfield_fast_lane(
                 )
 
         # Keep potential compatibility by delegating to canonical generic
-        # nearfield when the fused Pallas path is unavailable. It squares a
-        # concrete softening length on the host: a traced one cannot reach it.
-        generic_softening = float(getattr(fmm, "softening"))
+        # nearfield when the fused Pallas path is unavailable.
+        generic_softening: Union[float, Array] = base_softening
         if softening_sq is not None:
-            if not isinstance(softening_sq, Real):
+            if isinstance(softening_sq, Real):
+                generic_softening = math.sqrt(float(softening_sq))
+            elif is_per_particle_softening(softening_sq):
+                generic_softening = jnp.sqrt(
+                    jnp.maximum(
+                        jnp.asarray(softening_sq, dtype=live_positions.dtype), 0.0
+                    )
+                )
+            else:
                 raise NotImplementedError(
                     "an array softening_sq reaches the near-field potential on the "
                     "fused Pallas lane only; the generic lane squares a Python "
                     "float softening length"
                 )
-            generic_softening = math.sqrt(float(softening_sq))
         has_leaf_groups = int(state.nearfield_leaf_particle_indices.size) > 0
         leaf_particle_indices_override = (
             state.nearfield_leaf_particle_indices if has_leaf_groups else None
@@ -701,6 +723,7 @@ def evaluate_large_n_nearfield_fast_lane(
             G=g_value,
             softening=generic_softening,
             softening_kernel=getattr(fmm, "softening_kernel", None),
+            softening_combine=softening_combine,
             max_leaf_size=int(state.max_leaf_size),
             return_potential=True,
             nearfield_mode=str(state.nearfield_mode),
@@ -737,9 +760,10 @@ def evaluate_large_n_nearfield_fast_lane(
             masses_sorted=live_masses,
             payload=state.radix_fast_payload,
             G=g_value,
-            softening=float(getattr(fmm, "softening")),
+            softening=base_softening,
             **soft_kw,
             softening_kernel=getattr(fmm, "softening_kernel", None),
+            softening_combine=softening_combine,
             return_potential=False,
             use_pallas=use_pallas,
             differentiable=differentiable,
@@ -764,9 +788,10 @@ def evaluate_large_n_nearfield_fast_lane(
             masses_sorted=live_masses,
             payload=overflow_payload,
             G=g_value,
-            softening=float(getattr(fmm, "softening")),
+            softening=base_softening,
             **soft_kw,
             softening_kernel=getattr(fmm, "softening_kernel", None),
+            softening_combine=softening_combine,
             use_pallas=use_pallas,
         )
         return _with_scale(near_acc + overflow_payload_acc, near_scale)
@@ -791,9 +816,10 @@ def evaluate_large_n_nearfield_fast_lane(
         state.nearfield_target_block_source_leaf_ids,
         state.nearfield_target_block_valid_mask,
         G=g_value,
-        softening=float(getattr(fmm, "softening")),
+        softening=base_softening,
         **soft_kw,
         softening_kernel=getattr(fmm, "softening_kernel", None),
+        softening_combine=softening_combine,
         target_leaf_batch_size=int(state.nearfield_target_leaf_batch_size),
         target_block_tile_size=int(state.nearfield_target_block_tile_size),
         target_block_tile_scan_unroll=int(

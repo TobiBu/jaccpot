@@ -53,8 +53,12 @@ from yggdrax.dtypes import INDEX_DTYPE
 
 from jaccpot._env import env_float, env_int
 from jaccpot.softening import (
+    combine_pair_softening_params,
     masked_pair_factors,
     pair_softening_sq_derivative,
+    pair_softening_sq_weights,
+    per_particle_softening_params_from_sq,
+    resolve_softening_combine,
     resolve_softening_kernel,
     softening_params_from_sq,
 )
@@ -426,6 +430,8 @@ def _leafpair_accel_analytic_vjp(
     tiers: Optional[Tuple[Tuple[Any, int], ...]] = None,
     parameter_cotangents: bool = False,
     softening_kernel: Optional[str] = None,
+    leaf_softening_sq: Optional[Float[Array, "leaves w"]] = None,
+    softening_combine: Optional[str] = None,
 ) -> Tuple[Array, ...]:
     """Analytic reverse of the leaf-pair near field in **O(N) memory**.
 
@@ -509,23 +515,35 @@ def _leafpair_accel_analytic_vjp(
         The pair kernel (:mod:`jaccpot.softening`). A compact kernel contracts
         ``-G m (g I + (1/r) dg/dr r r^T)`` and its ``dg/d(eps^2)``; Plummer keeps
         the expressions above bit for bit.
+    leaf_softening_sq : Optional[Float[Array, 'leaves w']]
+        Optional per-particle squared softening in leaf-major layout
+        ``[num_leaves, W]``. When provided, overrides scalar ``softening_sq``
+        and ``softening_sq_bar`` is returned with shape ``[num_leaves, W]``.
+    softening_combine : Optional[str]
+        Symmetric pairwise combining rule (``"max"`` or ``"mean"``) when
+        ``leaf_softening_sq`` is provided.
 
     Returns
     -------
     Tuple[Array, ...]
         ``(leaf_positions_bar, leaf_masses_bar)`` in the leaf-major layout, both
         zero-shaped-like their primal when the tables are empty; with
-        ``parameter_cotangents`` also ``softening_sq_bar`` and ``G_bar`` as 0-d
+        ``parameter_cotangents`` also ``softening_sq_bar`` (0-d for scalar
+        softening or ``[num_leaves, W]`` for per-particle) and ``G_bar`` as 0-d
         arrays.
     """
     dtype = leaf_positions.dtype
     num_leaves = int(leaf_positions.shape[0])
     width = int(leaf_positions.shape[1])
     num_slots = int(source_leaf_ids.shape[1]) * int(source_leaf_ids.shape[2])
+    per_particle = leaf_softening_sq is not None
     if num_leaves == 0 or width == 0 or num_slots == 0:
         empty = (jnp.zeros_like(leaf_positions), jnp.zeros_like(leaf_masses))
         if parameter_cotangents:
-            return empty + (jnp.zeros((), dtype), jnp.zeros((), dtype))
+            soft_empty = (
+                jnp.zeros_like(leaf_masses) if per_particle else jnp.zeros((), dtype)
+            )
+            return empty + (soft_empty, jnp.zeros((), dtype))
         return empty
 
     # Normalise the scalars to arrays. A caller whose ``G``/``softening_sq`` are
@@ -535,10 +553,19 @@ def _leafpair_accel_analytic_vjp(
     # single-GPU caller happens to pass concrete device arrays, so only a jitted
     # caller (e.g. the distributed shard_map body) trips it.
     G = jnp.asarray(G, dtype)
-    softening_sq = jnp.asarray(softening_sq, dtype)
     kernel = resolve_softening_kernel(softening_kernel)
+    combine = resolve_softening_combine(softening_combine)
     plummer = kernel == "plummer"
-    kparams = softening_params_from_sq(kernel, softening_sq, dtype)
+    if per_particle:
+        leaf_soft_sq_arr = jnp.asarray(leaf_softening_sq, dtype)
+        leaf_sp = per_particle_softening_params_from_sq(
+            kernel, leaf_soft_sq_arr, combine=combine, dtype=dtype
+        )
+        kparams = None
+    else:
+        softening_sq = jnp.asarray(softening_sq, dtype)
+        leaf_sp = None
+        kparams = softening_params_from_sq(kernel, softening_sq, dtype)
 
     slot_ids = jnp.reshape(source_leaf_ids, (num_leaves, num_slots))
     slot_valid = jnp.reshape(source_valid, (num_leaves, num_slots))
@@ -613,11 +640,13 @@ def _leafpair_accel_analytic_vjp(
             cot_t = jnp.where(
                 tgt_mask[..., None], cot_leaf[safe_tgt], jnp.zeros((), dtype)
             )
+            tgt_sp = leaf_sp[safe_tgt] if per_particle else None  # (B, W, 2)
 
             def slot_body(
-                inner: Tuple[Array, Array, Array, Array, Array], slot_start: Array
-            ) -> Tuple[Tuple[Array, Array, Array, Array, Array], None]:
-                pos_acc, mass_acc, tgt_acc, soft_acc, g_acc = inner
+                inner: Tuple[Array, Array, Array, Array, Array, Array],
+                slot_start: Array,
+            ) -> Tuple[Tuple[Array, Array, Array, Array, Array, Array], None]:
+                pos_acc, mass_acc, tgt_acc, soft_acc, tgt_soft_acc, g_acc = inner
                 sl = slot_start + slot_offsets
                 sl_in_range = sl < tier_slots
                 safe_sl = jnp.where(sl_in_range, sl, 0)
@@ -628,9 +657,9 @@ def _leafpair_accel_analytic_vjp(
                 safe_src = jnp.where(valid_slot, src_leaf, 0)
 
                 def _apply(
-                    acc_in: Tuple[Array, Array, Array, Array, Array],
-                ) -> Tuple[Array, Array, Array, Array, Array]:
-                    pos_in, mass_in, tgt_in, soft_in, g_in = acc_in
+                    acc_in: Tuple[Array, Array, Array, Array, Array, Array],
+                ) -> Tuple[Array, Array, Array, Array, Array, Array]:
+                    pos_in, mass_in, tgt_in, soft_in, tgt_soft_in, g_in = acc_in
                     src_pos = leaf_positions[safe_src]  # (B, T, W, 3)
                     src_mass = leaf_masses[safe_src]  # (B, T, W)
                     src_mask = leaf_mask[safe_src] & valid_slot[..., None]
@@ -641,7 +670,31 @@ def _leafpair_accel_analytic_vjp(
                     cot_b = cot_t[:, None, :, None, :]  # (B, 1, Wt, 1, 3)
                     cd = jnp.sum(cot_b * diff, axis=-1)  # (B, T, Wt, Ws)
                     m = src_mass[:, :, None, :, None]  # (B, T, 1, Ws, 1)
-                    if plummer:
+                    if per_particle:
+                        src_sp = leaf_sp[safe_src]  # (B, T, Ws, 2)
+                        p0_t = tgt_sp[:, None, :, None, 0]
+                        p1_t = tgt_sp[:, None, :, None, 1]
+                        p0_s = src_sp[:, :, None, :, 0]
+                        p1_s = src_sp[:, :, None, :, 1]
+                        pair_params = combine_pair_softening_params(
+                            p0_t, p1_t, p0_s, p1_s, kernel, combine
+                        )
+                        r2 = jnp.sum(diff * diff, axis=-1)
+                        inv_dist3, _, dgr = masked_pair_factors(
+                            r2, pair_mask, pair_params, kernel, derivative=True
+                        )
+                        dgde = jnp.where(
+                            pair_mask,
+                            pair_softening_sq_derivative(
+                                jnp.where(pair_mask, r2, 1.0), pair_params, kernel
+                            ),
+                            0.0,
+                        )
+                        pair = m * (
+                            inv_dist3[..., None] * cot_b
+                            + dgr[..., None] * cd[..., None] * diff
+                        )
+                    elif plummer:
                         dist_sq = jnp.sum(diff * diff, axis=-1) + softening_sq
                         safe_dist_sq = jnp.where(
                             pair_mask, dist_sq, jnp.ones_like(dist_sq)
@@ -690,7 +743,19 @@ def _leafpair_accel_analytic_vjp(
                         # masking; `m * cd` is the product the mass cotangent reduces.
                         m_cd = src_mass[:, :, None, :] * cd  # (B, T, Wt, Ws)
                         g_in = g_in - jnp.sum(m_cd * inv_dist3)
-                        if plummer:
+                        if per_particle:
+                            w_t, w_s = pair_softening_sq_weights(p0_t, p0_s, combine)
+                            pair_sbar = -G * m_cd * dgde
+                            tgt_soft_in = tgt_soft_in + jnp.sum(
+                                pair_sbar * w_t, axis=(1, 3)
+                            )
+                            src_soft_contrib = jnp.where(
+                                valid_slot[..., None],
+                                jnp.sum(pair_sbar * w_s, axis=2),
+                                0.0,
+                            )
+                            soft_in = soft_in.at[safe_src].add(src_soft_contrib)
+                        elif plummer:
                             soft_in = soft_in + 1.5 * G * jnp.sum(m_cd * inv_dist5)
                         else:
                             soft_in = soft_in - G * jnp.sum(m_cd * dgde)
@@ -700,18 +765,10 @@ def _leafpair_accel_analytic_vjp(
                         mass_in.at[safe_src].add(src_mass_contrib),
                         tgt_in + tgt_contrib,
                         soft_in,
+                        tgt_soft_in,
                         g_in,
                     )
 
-                # Skip whole tiles that carry no valid source slot. Every term above is
-                # masked by ``valid_slot``, so an all-invalid tile contributes exactly
-                # zero -- this is a pure work saving, not an approximation. It matters
-                # because the prepacked payload is padded to the GLOBAL maximum neighbour
-                # count (one leaf typically neighbours every other), so the fill is
-                # 45% at N=200000 and 14.5% at N=1000000 on the canonical galaxy config:
-                # most tiles are pure padding. The forward lane has had this skip all
-                # along (``_accumulate_target_block_tile_sequence``); its absence here is
-                # why the near-field reverse ran ~18x its own forward.
                 if skip_empty_tiles:
                     return (
                         lax.cond(jnp.any(valid_slot), _apply, lambda acc: acc, inner),
@@ -719,13 +776,30 @@ def _leafpair_accel_analytic_vjp(
                     )
                 return _apply(inner), None
 
-            (pos_bar, mass_bar, tgt_total, soft_bar, g_bar), _ = lax.scan(
-                slot_body,
-                (pos_bar, mass_bar, jnp.zeros_like(tgt_pos), soft_bar, g_bar),
-                slot_starts,
+            tgt_soft_zero = (
+                jnp.zeros_like(tgt_pos[..., 0])
+                if (per_particle and parameter_cotangents)
+                else jnp.zeros((), dtype)
+            )
+            (pos_bar, mass_bar, tgt_total, soft_bar, tgt_soft_total, g_bar), _ = (
+                lax.scan(
+                    slot_body,
+                    (
+                        pos_bar,
+                        mass_bar,
+                        jnp.zeros_like(tgt_pos),
+                        soft_bar,
+                        tgt_soft_zero,
+                        g_bar,
+                    ),
+                    slot_starts,
+                )
             )
             tgt_total = jnp.where(tgt_in_range[:, None, None], tgt_total, 0.0)
             pos_bar = pos_bar.at[safe_tgt].add(tgt_total)
+            if per_particle and parameter_cotangents:
+                tgt_soft_total = jnp.where(tgt_in_range[:, None], tgt_soft_total, 0.0)
+                soft_bar = soft_bar.at[safe_tgt].add(tgt_soft_total)
             return (pos_bar, mass_bar, soft_bar, g_bar), None
 
         return lax.scan(leaf_body, carry, leaf_starts)[0]
@@ -733,7 +807,11 @@ def _leafpair_accel_analytic_vjp(
     carry = (
         jnp.zeros_like(leaf_positions),
         jnp.zeros_like(leaf_masses),
-        jnp.zeros((), dtype),
+        (
+            jnp.zeros_like(leaf_masses)
+            if (per_particle and parameter_cotangents)
+            else jnp.zeros((), dtype)
+        ),
         jnp.zeros((), dtype),
     )
     if tiers is None:
@@ -1111,3 +1189,179 @@ def _pair_accel_cvjp_bwd(
 
 
 _pair_accel_cvjp.defvjp(_pair_accel_cvjp_fwd, _pair_accel_cvjp_bwd)
+
+
+def _pair_accel_per_particle_masked(
+    target_positions: Float[Array, "pairs w 3"],
+    source_positions: Float[Array, "pairs sw 3"],
+    source_masses: Float[Array, "pairs sw"],
+    target_mask: Bool[Array, "pairs w"],
+    source_mask: Bool[Array, "pairs sw"],
+    target_softening_sq: Float[Array, "pairs w"],
+    source_softening_sq: Float[Array, "pairs sw"],
+    G: Array,
+    softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
+) -> Array:
+    """Accel-only batched pair contributions with per-particle softening."""
+    diff = target_positions[:, :, None, :] - source_positions[:, None, :, :]
+    r2 = jnp.sum(diff * diff, axis=-1)
+    pair_mask = target_mask[:, :, None] & source_mask[:, None, :]
+    kernel = resolve_softening_kernel(softening_kernel)
+    combine = resolve_softening_combine(softening_combine)
+    tgt_sp = per_particle_softening_params_from_sq(
+        kernel, target_softening_sq, combine=combine, dtype=r2.dtype
+    )
+    src_sp = per_particle_softening_params_from_sq(
+        kernel, source_softening_sq, combine=combine, dtype=r2.dtype
+    )
+    params = combine_pair_softening_params(
+        tgt_sp[:, :, None, 0],
+        tgt_sp[:, :, None, 1],
+        src_sp[:, None, :, 0],
+        src_sp[:, None, :, 1],
+        kernel,
+        combine,
+    )
+    inv_dist3 = masked_pair_factors(r2, pair_mask, params, kernel)[0]
+    weighted = inv_dist3 * source_masses[:, None, :]
+    accels = -G * jnp.sum(weighted[..., None] * diff, axis=2)
+    return jnp.where(target_mask[..., None], accels, 0.0)
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(8, 9))
+def _pair_accel_per_particle_cvjp(
+    target_positions: Float[Array, "pairs w 3"],
+    source_positions: Float[Array, "pairs sw 3"],
+    source_masses: Float[Array, "pairs sw"],
+    target_mask_f: Float[Array, "pairs w"],
+    source_mask_f: Float[Array, "pairs sw"],
+    target_softening_sq: Float[Array, "pairs w"],
+    source_softening_sq: Float[Array, "pairs sw"],
+    G: Array,
+    softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
+) -> Array:
+    """Analytic ``custom_vjp`` twin of :func:`_pair_accel_cvjp` for per-particle softening."""
+    return _pair_accel_per_particle_masked(
+        target_positions,
+        source_positions,
+        source_masses,
+        target_mask_f > 0.5,
+        source_mask_f > 0.5,
+        target_softening_sq,
+        source_softening_sq,
+        G,
+        softening_kernel,
+        softening_combine,
+    )
+
+
+def _pair_accel_per_particle_cvjp_fwd(
+    target_positions: Float[Array, "pairs w 3"],
+    source_positions: Float[Array, "pairs sw 3"],
+    source_masses: Float[Array, "pairs sw"],
+    target_mask_f: Float[Array, "pairs w"],
+    source_mask_f: Float[Array, "pairs sw"],
+    target_softening_sq: Float[Array, "pairs w"],
+    source_softening_sq: Float[Array, "pairs sw"],
+    G: Array,
+    softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
+) -> Tuple[Array, Tuple[Array, ...]]:
+    accels = _pair_accel_per_particle_masked(
+        target_positions,
+        source_positions,
+        source_masses,
+        target_mask_f > 0.5,
+        source_mask_f > 0.5,
+        target_softening_sq,
+        source_softening_sq,
+        G,
+        softening_kernel,
+        softening_combine,
+    )
+    return accels, (
+        target_positions,
+        source_positions,
+        source_masses,
+        target_mask_f,
+        source_mask_f,
+        target_softening_sq,
+        source_softening_sq,
+        jnp.asarray(G),
+    )
+
+
+def _pair_accel_per_particle_cvjp_bwd(
+    softening_kernel: Optional[str],
+    softening_combine: Optional[str],
+    residual: Tuple[Array, ...],
+    cotangent: Float[Array, "pairs w 3"],
+) -> Tuple[Array, ...]:
+    (
+        target_positions,
+        source_positions,
+        source_masses,
+        target_mask_f,
+        source_mask_f,
+        target_softening_sq,
+        source_softening_sq,
+        G,
+    ) = residual
+    target_mask = target_mask_f > 0.5
+    source_mask = source_mask_f > 0.5
+    cot = jnp.where(target_mask[..., None], cotangent, 0.0)
+    diff = target_positions[:, :, None, :] - source_positions[:, None, :, :]
+    r2 = jnp.sum(diff * diff, axis=-1)
+    pair_mask = target_mask[:, :, None] & source_mask[:, None, :]
+    kernel = resolve_softening_kernel(softening_kernel)
+    combine = resolve_softening_combine(softening_combine)
+    tgt_sp = per_particle_softening_params_from_sq(
+        kernel, target_softening_sq, combine=combine, dtype=r2.dtype
+    )
+    src_sp = per_particle_softening_params_from_sq(
+        kernel, source_softening_sq, combine=combine, dtype=r2.dtype
+    )
+    p0_t = tgt_sp[:, :, None, 0]
+    p1_t = tgt_sp[:, :, None, 1]
+    p0_s = src_sp[:, None, :, 0]
+    p1_s = src_sp[:, None, :, 1]
+    params = combine_pair_softening_params(p0_t, p1_t, p0_s, p1_s, kernel, combine)
+    inv_dist3, _, dg = masked_pair_factors(
+        r2, pair_mask, params, kernel, derivative=True
+    )
+    dgde = jnp.where(
+        pair_mask,
+        pair_softening_sq_derivative(jnp.where(pair_mask, r2, 1.0), params, kernel),
+        0.0,
+    )
+    m = source_masses[:, None, :, None]
+    cd = jnp.sum(cot[:, :, None, :] * diff, axis=-1)
+    pair = m * (
+        inv_dist3[..., None] * cot[:, :, None, :] + dg[..., None] * cd[..., None] * diff
+    )
+    target_positions_bar = -G * jnp.sum(pair, axis=2)
+    source_positions_bar = G * jnp.sum(pair, axis=1)
+    source_masses_bar = -G * jnp.sum(inv_dist3 * cd, axis=1)
+    m_cd = source_masses[:, None, :] * cd
+    G_bar = -jnp.sum(m_cd * inv_dist3)
+    w_t, w_s = pair_softening_sq_weights(p0_t, p0_s, combine)
+    pair_sbar = -G * m_cd * dgde
+    target_soft_bar = jnp.sum(pair_sbar * w_t, axis=2).astype(target_softening_sq.dtype)
+    source_soft_bar = jnp.sum(pair_sbar * w_s, axis=1).astype(source_softening_sq.dtype)
+    return (
+        target_positions_bar,
+        source_positions_bar,
+        source_masses_bar,
+        jnp.zeros_like(target_mask_f),
+        jnp.zeros_like(source_mask_f),
+        target_soft_bar,
+        source_soft_bar,
+        jnp.reshape(G_bar.astype(G.dtype), jnp.shape(G)),
+    )
+
+
+_pair_accel_per_particle_cvjp.defvjp(
+    _pair_accel_per_particle_cvjp_fwd, _pair_accel_per_particle_cvjp_bwd
+)

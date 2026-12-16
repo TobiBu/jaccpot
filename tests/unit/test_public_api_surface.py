@@ -44,6 +44,7 @@ EXPECTED_ALL = {
     "TreeConfig",
     "differentiable_rollout",
     "direct_sum_gravitational_acceleration",
+    "softening_from_species",
 }
 
 # Frozen preset members (name -> value). ODISSEO selects presets by these.
@@ -78,6 +79,7 @@ EXPECTED_FMM_INIT_KWARGS = {
     "G",
     "softening",
     "softening_kernel",
+    "softening_combine",
     "precision",
     "working_dtype",
     "advanced",
@@ -144,6 +146,7 @@ def test_export_kinds() -> None:
     # Callable (function).
     assert callable(jaccpot.direct_sum_gravitational_acceleration)
     assert callable(jaccpot.differentiable_rollout)
+    assert callable(jaccpot.softening_from_species)
 
 
 def test_public_class_is_the_solver_facade() -> None:

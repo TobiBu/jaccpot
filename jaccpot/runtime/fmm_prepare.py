@@ -41,6 +41,7 @@ from jaccpot.nearfield.near_field import (
     prepare_bucketed_scatter_schedules_from_groups,
     prepare_leaf_neighbor_pairs,
 )
+from jaccpot.softening import is_per_particle_softening, validate_softening
 from jaccpot.upward.tree_expansions import TreeUpwardData
 from jaccpot.upward.tree_geometry import compute_tree_geometry_compiled
 
@@ -3289,7 +3290,7 @@ class PrepareMixin(_EngineBase):
                 if num_levels_fb is None:
                     num_levels_fb = int(get_level_offsets(tree_now).shape[0] - 1)
                 eps_sq_fb = jnp.asarray(
-                    float(self.softening) ** 2,
+                    float(self.softening_max) ** 2,
                     jnp.asarray(walk_geometry.radius).dtype,
                 )
                 cross_own = None
@@ -3475,7 +3476,7 @@ class PrepareMixin(_EngineBase):
             node_radii=radii,
             max_particle_mass=jnp.max(jnp.abs(tree_artifacts.masses_sorted)),
             gravitational_constant=float(self.G),
-            softening_sq=jnp.asarray(float(self.softening) ** 2, radii.dtype),
+            softening_sq=jnp.asarray(float(self.softening_max) ** 2, radii.dtype),
             factor=float(self.mac_force_scale_floor),
             num_levels=int(num_levels),
         )
@@ -3558,7 +3559,7 @@ class PrepareMixin(_EngineBase):
             node_mass=mass,
             node_radii=radii,
             softening_sq=jnp.asarray(
-                float(self.softening) ** 2, jnp.asarray(radii).dtype
+                float(self.softening_max) ** 2, jnp.asarray(radii).dtype
             ),
             gravitational_constant=float(self.G),
             node_centers=node_centers,
@@ -3641,7 +3642,7 @@ class PrepareMixin(_EngineBase):
                 "the fused force-scale seed needs the walk's far and near lists"
             )
         dtype = jnp.asarray(tree_artifacts.positions_sorted).dtype
-        eps_sq = jnp.asarray(float(self.softening) ** 2, dtype)
+        eps_sq = jnp.asarray(float(self.softening_max) ** 2, dtype)
         num_levels = self._resolve_upward_num_levels(tree)
         if num_levels is None:
             num_levels = int(get_level_offsets(tree).shape[0] - 1)
@@ -4389,6 +4390,7 @@ class PrepareMixin(_EngineBase):
         force_scale_nodes: Optional[Array] = None,
         runtime_overrides_override: Optional[_RuntimeExecutionOverrides] = None,
         fused_device_mode: bool = False,
+        softening: Optional[Union[float, Array]] = None,
     ) -> PreparedStateLike:
         """Precompute tree and interaction data for repeated evaluations.
 
@@ -4510,159 +4512,196 @@ class PrepareMixin(_EngineBase):
         theta_val = float(self.theta if theta is None else theta)
         mac_type_val = self._base_mac_type()
 
-        if can_use_large_n_prepare_path(
-            self,
-            positions_arr=positions_arr,
-            masses_arr=masses_arr,
-            allow_stateful_cache=allow_stateful_cache,
-        ):
-            return prepare_large_n_state(
+        soft_eff: Union[float, Array] = (
+            self.softening if softening is None else softening
+        )
+        soft_arr_input: Optional[Array] = None
+        if is_per_particle_softening(soft_eff):
+            validate_softening(
+                soft_eff,
+                num_particles=int(positions_arr.shape[0]),
+            )
+            soft_arr_input = jnp.asarray(soft_eff, dtype=positions_arr.dtype)
+        elif softening is not None:
+            validate_softening(softening, num_particles=int(positions_arr.shape[0]))
+
+        prev_soft_override = getattr(self, "_call_softening_override", None)
+        if softening is not None:
+            self._call_softening_override = soft_eff
+        try:
+            if can_use_large_n_prepare_path(
                 self,
                 positions_arr=positions_arr,
                 masses_arr=masses_arr,
-                input_dtype=input_dtype,
-                request=LargeNPrepareRequest(
-                    bounds=bounds,
-                    leaf_size=int(leaf_size),
+                allow_stateful_cache=allow_stateful_cache,
+            ):
+                return prepare_large_n_state(
+                    self,
+                    positions_arr=positions_arr,
+                    masses_arr=masses_arr,
+                    input_dtype=input_dtype,
+                    request=LargeNPrepareRequest(
+                        bounds=bounds,
+                        leaf_size=int(leaf_size),
+                        max_order=int(max_order),
+                        theta_val=theta_val,
+                        mac_type_val=mac_type_val,
+                        refine_local_val=refine_local_val,
+                        max_refine_levels_val=max_refine_levels_val,
+                        aspect_threshold_val=aspect_threshold_val,
+                        jit_tree_override=jit_tree,
+                        allow_stateful_cache=allow_stateful_cache,
+                        runtime_traversal_config=runtime_traversal_config,
+                        runtime_m2l_chunk_size=runtime_m2l_chunk_size,
+                        runtime_l2l_chunk_size=runtime_l2l_chunk_size,
+                        upward_center_mode=upward_center_mode,
+                        record_retry=record_retry,
+                        collected_retries=collected_retries,
+                    ),
+                    # Threaded, not dropped: the lane now carries the criterion, so an
+                    # externally injected scale has to reach it. Silently ignoring it
+                    # here would make a prepare/evaluate loop measure the prepass's
+                    # scale while believing it measured the injected one -- the same
+                    # back-door `force_scale_nodes=` was added to close.
+                    supplied_force_scale=force_scale_nodes,
+                    fused_device_mode=bool(fused_device_mode),
+                    softening_input=soft_arr_input,
+                )
+
+            tree_artifacts = self._prepare_state_tree_and_upward(
+                positions_arr=positions_arr,
+                masses_arr=masses_arr,
+                bounds=bounds,
+                leaf_size=int(leaf_size),
+                max_order=int(max_order),
+                refine_local_val=refine_local_val,
+                max_refine_levels_val=max_refine_levels_val,
+                aspect_threshold_val=aspect_threshold_val,
+                jit_tree_override=jit_tree,
+                upward_center_mode=upward_center_mode,
+                allow_stateful_cache=allow_stateful_cache,
+            )
+            force_scale_nodes = self._resolve_force_scale_nodes_for_prepare(
+                tree_artifacts=tree_artifacts,
+                supplied_force_scale=force_scale_nodes,
+                positions_arr=positions_arr,
+                masses_arr=masses_arr,
+                bounds=bounds,
+                leaf_size=int(leaf_size),
+                max_order=int(max_order),
+                jit_tree=jit_tree,
+                upward_center_mode=upward_center_mode,
+                runtime_traversal_config=runtime_traversal_config,
+                runtime_m2l_chunk_size=runtime_m2l_chunk_size,
+                runtime_l2l_chunk_size=runtime_l2l_chunk_size,
+                record_retry=record_retry,
+                refine_local_val=refine_local_val,
+                max_refine_levels_val=max_refine_levels_val,
+                aspect_threshold_val=aspect_threshold_val,
+            )
+            dual_tree_artifacts = tree_artifacts
+            if self._uses_per_node_effective_theta():
+                # Fold the criterion into geometry.radius *before* the dual build, since
+                # that is what `_build_mac_extents` reads. `dehnen_radius_scale` must stay
+                # at 1.0 here: it multiplies the same radii, so any other value silently
+                # rescales every per-node angle.
+                if float(self.dehnen_radius_scale) != 1.0:
+                    raise ValueError(
+                        "mac_type='dehnen_theta' requires dehnen_radius_scale=1.0; it "
+                        "scales the same geometry.radius the per-node opening angles are "
+                        f"folded into (got {self.dehnen_radius_scale})"
+                    )
+                dual_tree_artifacts = self._apply_per_node_effective_theta(
+                    tree_artifacts=tree_artifacts,
+                    force_scale_nodes=force_scale_nodes,
                     max_order=int(max_order),
                     theta_val=theta_val,
-                    mac_type_val=mac_type_val,
-                    refine_local_val=refine_local_val,
-                    max_refine_levels_val=max_refine_levels_val,
-                    aspect_threshold_val=aspect_threshold_val,
-                    jit_tree_override=jit_tree,
-                    allow_stateful_cache=allow_stateful_cache,
-                    runtime_traversal_config=runtime_traversal_config,
-                    runtime_m2l_chunk_size=runtime_m2l_chunk_size,
-                    runtime_l2l_chunk_size=runtime_l2l_chunk_size,
-                    upward_center_mode=upward_center_mode,
-                    record_retry=record_retry,
-                    collected_retries=collected_retries,
-                ),
-                # Threaded, not dropped: the lane now carries the criterion, so an
-                # externally injected scale has to reach it. Silently ignoring it
-                # here would make a prepare/evaluate loop measure the prepass's
-                # scale while believing it measured the injected one -- the same
-                # back-door `force_scale_nodes=` was added to close.
-                supplied_force_scale=force_scale_nodes,
-                fused_device_mode=bool(fused_device_mode),
-            )
-
-        tree_artifacts = self._prepare_state_tree_and_upward(
-            positions_arr=positions_arr,
-            masses_arr=masses_arr,
-            bounds=bounds,
-            leaf_size=int(leaf_size),
-            max_order=int(max_order),
-            refine_local_val=refine_local_val,
-            max_refine_levels_val=max_refine_levels_val,
-            aspect_threshold_val=aspect_threshold_val,
-            jit_tree_override=jit_tree,
-            upward_center_mode=upward_center_mode,
-            allow_stateful_cache=allow_stateful_cache,
-        )
-        force_scale_nodes = self._resolve_force_scale_nodes_for_prepare(
-            tree_artifacts=tree_artifacts,
-            supplied_force_scale=force_scale_nodes,
-            positions_arr=positions_arr,
-            masses_arr=masses_arr,
-            bounds=bounds,
-            leaf_size=int(leaf_size),
-            max_order=int(max_order),
-            jit_tree=jit_tree,
-            upward_center_mode=upward_center_mode,
-            runtime_traversal_config=runtime_traversal_config,
-            runtime_m2l_chunk_size=runtime_m2l_chunk_size,
-            runtime_l2l_chunk_size=runtime_l2l_chunk_size,
-            record_retry=record_retry,
-            refine_local_val=refine_local_val,
-            max_refine_levels_val=max_refine_levels_val,
-            aspect_threshold_val=aspect_threshold_val,
-        )
-        dual_tree_artifacts = tree_artifacts
-        if self._uses_per_node_effective_theta():
-            # Fold the criterion into geometry.radius *before* the dual build, since
-            # that is what `_build_mac_extents` reads. `dehnen_radius_scale` must stay
-            # at 1.0 here: it multiplies the same radii, so any other value silently
-            # rescales every per-node angle.
-            if float(self.dehnen_radius_scale) != 1.0:
-                raise ValueError(
-                    "mac_type='dehnen_theta' requires dehnen_radius_scale=1.0; it "
-                    "scales the same geometry.radius the per-node opening angles are "
-                    f"folded into (got {self.dehnen_radius_scale})"
                 )
-            dual_tree_artifacts = self._apply_per_node_effective_theta(
-                tree_artifacts=tree_artifacts,
+
+            dual_downward_artifacts = self._prepare_state_dual_and_downward(
+                tree_artifacts=dual_tree_artifacts,
                 force_scale_nodes=force_scale_nodes,
-                max_order=int(max_order),
+                upward_center_mode=upward_center_mode,
                 theta_val=theta_val,
+                mac_type_val=mac_type_val,
+                dehnen_radius_scale=self.dehnen_radius_scale,
+                runtime_traversal_config=runtime_traversal_config,
+                runtime_m2l_chunk_size=runtime_m2l_chunk_size,
+                runtime_l2l_chunk_size=runtime_l2l_chunk_size,
+                record_retry=record_retry,
+                refine_local_val=refine_local_val,
+                max_refine_levels_val=max_refine_levels_val,
+                aspect_threshold_val=aspect_threshold_val,
+                allow_stateful_cache=allow_stateful_cache,
             )
 
-        dual_downward_artifacts = self._prepare_state_dual_and_downward(
-            tree_artifacts=dual_tree_artifacts,
-            force_scale_nodes=force_scale_nodes,
-            upward_center_mode=upward_center_mode,
-            theta_val=theta_val,
-            mac_type_val=mac_type_val,
-            dehnen_radius_scale=self.dehnen_radius_scale,
-            runtime_traversal_config=runtime_traversal_config,
-            runtime_m2l_chunk_size=runtime_m2l_chunk_size,
-            runtime_l2l_chunk_size=runtime_l2l_chunk_size,
-            record_retry=record_retry,
-            refine_local_val=refine_local_val,
-            max_refine_levels_val=max_refine_levels_val,
-            aspect_threshold_val=aspect_threshold_val,
-            allow_stateful_cache=allow_stateful_cache,
-        )
+            retry_events_tuple = tuple(collected_retries)
+            if allow_stateful_cache:
+                self._recent_retry_events = retry_events_tuple
 
-        retry_events_tuple = tuple(collected_retries)
-        if allow_stateful_cache:
-            self._recent_retry_events = retry_events_tuple
-
-        nearfield_interop = _build_nearfield_interop_data(
-            tree_artifacts.tree,
-            dual_downward_artifacts.neighbor_list,
-        )
-        nearfield_artifacts = self._prepare_state_nearfield_artifacts(
-            neighbor_list=dual_downward_artifacts.neighbor_list,
-            nearfield_interop=nearfield_interop,
-            leaf_cap=tree_artifacts.leaf_cap,
-            num_particles=int(positions_arr.shape[0]),
-            cache_entry=dual_downward_artifacts.cache_entry,
-            allow_stateful_cache=allow_stateful_cache,
-        )
-        _prepare_diag(
-            "nearfield bytes "
-            f"target_leaf_ids={_format_nbytes(_estimate_payload_nbytes(nearfield_artifacts.target_leaf_ids))} "
-            f"source_leaf_ids={_format_nbytes(_estimate_payload_nbytes(nearfield_artifacts.source_leaf_ids))} "
-            f"valid_pairs={_format_nbytes(_estimate_payload_nbytes(nearfield_artifacts.valid_pairs))} "
-            f"chunk_sort_indices={_format_nbytes(_estimate_payload_nbytes(nearfield_artifacts.chunk_sort_indices))} "
-            f"chunk_group_ids={_format_nbytes(_estimate_payload_nbytes(nearfield_artifacts.chunk_group_ids))} "
-            f"chunk_unique_indices={_format_nbytes(_estimate_payload_nbytes(nearfield_artifacts.chunk_unique_indices))}"
-        )
-        return FMMPreparedState(
-            tree=tree_artifacts.tree,
-            upward=_prepared_state_upward_payload(
-                upward=tree_artifacts.upward,
-                memory_objective=self.memory_objective,
-            ),
-            downward=dual_downward_artifacts.downward,
-            neighbor_list=dual_downward_artifacts.neighbor_list,
-            max_leaf_size=tree_artifacts.leaf_cap,
-            input_dtype=input_dtype,
-            working_dtype=positions_arr.dtype,
-            expansion_basis=self.expansion_basis,
-            theta=theta_val,
-            topology_key=tree_artifacts.topology_key,
-            interactions=dual_downward_artifacts.interactions,
-            dual_tree_result=dual_downward_artifacts.traversal_result,
-            retry_events=retry_events_tuple,
-            nearfield_interop=nearfield_interop,
-            nearfield_target_leaf_ids=nearfield_artifacts.target_leaf_ids,
-            nearfield_source_leaf_ids=nearfield_artifacts.source_leaf_ids,
-            nearfield_valid_pairs=nearfield_artifacts.valid_pairs,
-            nearfield_chunk_sort_indices=nearfield_artifacts.chunk_sort_indices,
-            nearfield_chunk_group_ids=nearfield_artifacts.chunk_group_ids,
-            nearfield_chunk_unique_indices=nearfield_artifacts.chunk_unique_indices,
-            force_scale_nodes=force_scale_nodes,
-        )
+            nearfield_interop = _build_nearfield_interop_data(
+                tree_artifacts.tree,
+                dual_downward_artifacts.neighbor_list,
+            )
+            nearfield_artifacts = self._prepare_state_nearfield_artifacts(
+                neighbor_list=dual_downward_artifacts.neighbor_list,
+                nearfield_interop=nearfield_interop,
+                leaf_cap=tree_artifacts.leaf_cap,
+                num_particles=int(positions_arr.shape[0]),
+                cache_entry=dual_downward_artifacts.cache_entry,
+                allow_stateful_cache=allow_stateful_cache,
+            )
+            _prepare_diag(
+                "nearfield bytes "
+                f"target_leaf_ids={_format_nbytes(_estimate_payload_nbytes(nearfield_artifacts.target_leaf_ids))} "
+                f"source_leaf_ids={_format_nbytes(_estimate_payload_nbytes(nearfield_artifacts.source_leaf_ids))} "
+                f"valid_pairs={_format_nbytes(_estimate_payload_nbytes(nearfield_artifacts.valid_pairs))} "
+                f"chunk_sort_indices={_format_nbytes(_estimate_payload_nbytes(nearfield_artifacts.chunk_sort_indices))} "
+                f"chunk_group_ids={_format_nbytes(_estimate_payload_nbytes(nearfield_artifacts.chunk_group_ids))} "
+                f"chunk_unique_indices={_format_nbytes(_estimate_payload_nbytes(nearfield_artifacts.chunk_unique_indices))}"
+            )
+            softening_sorted = (
+                soft_arr_input[
+                    jnp.asarray(tree_artifacts.tree.particle_indices, dtype=INDEX_DTYPE)
+                ]
+                if soft_arr_input is not None
+                else None
+            )
+            if softening_sorted is None and softening is not None:
+                # Per-call scalar override on prepare_state: store broadcast so
+                # evaluate_prepared_state uses the override rather than self.softening.
+                softening_sorted = jnp.full(
+                    (int(positions_arr.shape[0]),),
+                    float(softening),
+                    dtype=positions_arr.dtype,
+                )
+            return FMMPreparedState(
+                tree=tree_artifacts.tree,
+                upward=_prepared_state_upward_payload(
+                    upward=tree_artifacts.upward,
+                    memory_objective=self.memory_objective,
+                ),
+                downward=dual_downward_artifacts.downward,
+                neighbor_list=dual_downward_artifacts.neighbor_list,
+                max_leaf_size=tree_artifacts.leaf_cap,
+                input_dtype=input_dtype,
+                working_dtype=positions_arr.dtype,
+                expansion_basis=self.expansion_basis,
+                theta=theta_val,
+                topology_key=tree_artifacts.topology_key,
+                interactions=dual_downward_artifacts.interactions,
+                dual_tree_result=dual_downward_artifacts.traversal_result,
+                retry_events=retry_events_tuple,
+                nearfield_interop=nearfield_interop,
+                nearfield_target_leaf_ids=nearfield_artifacts.target_leaf_ids,
+                nearfield_source_leaf_ids=nearfield_artifacts.source_leaf_ids,
+                nearfield_valid_pairs=nearfield_artifacts.valid_pairs,
+                nearfield_chunk_sort_indices=nearfield_artifacts.chunk_sort_indices,
+                nearfield_chunk_group_ids=nearfield_artifacts.chunk_group_ids,
+                nearfield_chunk_unique_indices=nearfield_artifacts.chunk_unique_indices,
+                force_scale_nodes=force_scale_nodes,
+                softening_sorted=softening_sorted,
+            )
+        finally:
+            if softening is not None:
+                self._call_softening_override = prev_soft_override

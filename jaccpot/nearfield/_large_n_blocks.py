@@ -29,6 +29,8 @@ from jax import lax
 from jaxtyping import Array, Bool, Float, Int, jaxtyped
 from yggdrax.dtypes import INDEX_DTYPE, as_index
 
+from jaccpot.softening import is_per_particle_softening
+
 from ._kernels import (
     _pair_contributions_batched,
     _pair_contributions_batched_componentwise,
@@ -101,7 +103,7 @@ __all__ = ["compute_leaf_p2p_accelerations_target_block_pairs_only"]
 # other.
 
 
-@partial(jax.jit, static_argnames=("softening_kernel",))
+@partial(jax.jit, static_argnames=("softening_kernel", "softening_combine"))
 @jaxtyped(typechecker=beartype)
 def _compute_leaf_p2p_prepared_large_n_self_only_impl(
     positions: Float[Array, "n 3"],
@@ -113,6 +115,7 @@ def _compute_leaf_p2p_prepared_large_n_self_only_impl(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
 ) -> Array:
     """Self-leaf portion of the specialized large-N accel-only kernel.
 
@@ -156,12 +159,20 @@ def _compute_leaf_p2p_prepared_large_n_self_only_impl(
     dtype = positions.dtype
     g_const = jnp.asarray(G, dtype=dtype)
     accelerations = jnp.zeros_like(positions)
+    per_particle = int(jnp.ndim(softening_sq)) == 1
+    leaf_soft_sq = (
+        jnp.where(leaf_mask, softening_sq[leaf_particle_idx], 0.0)
+        if per_particle
+        else None
+    )
     self_accel, _ = _self_contributions(
         leaf_positions,
         leaf_masses,
         leaf_mask,
-        softening_sq=softening_sq,
+        softening_sq=jnp.zeros((), dtype=dtype) if per_particle else softening_sq,
         softening_kernel=softening_kernel,
+        leaf_softening_sq=leaf_soft_sq,
+        softening_combine=softening_combine,
         G=g_const,
         compute_potential=False,
     )
@@ -177,6 +188,7 @@ def _compute_leaf_p2p_prepared_large_n_self_only_impl(
     jax.jit,
     static_argnames=(
         "softening_kernel",
+        "softening_combine",
         "edge_chunk_size",
         "chunks_per_superchunk",
         "chunk_scan_batch_size",
@@ -202,6 +214,7 @@ def _compute_leaf_p2p_prepared_large_n_pairs_only_impl(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     edge_chunk_size: int,
     chunks_per_superchunk: int,
     chunk_scan_batch_size: int = 1,
@@ -307,6 +320,14 @@ def _compute_leaf_p2p_prepared_large_n_pairs_only_impl(
     chunk_offsets = jnp.arange(chunk, dtype=INDEX_DTYPE)
     starts = jnp.arange(0, edge_count, chunk, dtype=INDEX_DTYPE)
 
+    per_particle = int(jnp.ndim(softening_sq)) == 1
+    leaf_soft_sq = (
+        jnp.where(leaf_mask, softening_sq[leaf_particle_idx], 0.0)
+        if per_particle
+        else None
+    )
+    soft_sq_scalar = jnp.zeros((), dtype=dtype) if per_particle else softening_sq
+
     def _chunk_probe_from_start(
         start: Array, active: Array
     ) -> tuple[Array, Array, Array, Array]:
@@ -332,8 +353,15 @@ def _compute_leaf_p2p_prepared_large_n_pairs_only_impl(
             src_pos,
             src_mass,
             src_mask,
-            softening_sq=softening_sq,
+            softening_sq=soft_sq_scalar,
             softening_kernel=softening_kernel,
+            target_softening_sq=(
+                leaf_soft_sq[tgt_leaf_local] if per_particle else None
+            ),
+            source_softening_sq=(
+                leaf_soft_sq[src_leaf_local] if per_particle else None
+            ),
+            softening_combine=softening_combine,
             G=g_const,
             compute_potential=False,
         )
@@ -500,6 +528,9 @@ def _accumulate_target_block_tile_sequence(
     g_const: Array,
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    target_softening_sq: Optional[Float[Array, "tbatch w"]] = None,
+    leaf_softening_sq: Optional[Float[Array, "leaves w"]] = None,
+    softening_combine: Optional[str] = None,
     tile_unroll: int,
     skip_empty_tiles: bool = False,
     componentwise_pairs: bool = False,
@@ -573,6 +604,20 @@ def _accumulate_target_block_tile_sequence(
         (leaf_batch * block_tile * block_size, leaf_size),
     )
 
+    per_particle = target_softening_sq is not None and leaf_softening_sq is not None
+    flat_target_soft_base = (
+        jnp.reshape(
+            jnp.broadcast_to(
+                target_softening_sq[:, None, None, :],
+                (leaf_batch, block_tile, block_size, leaf_size),
+            ),
+            (leaf_batch * block_tile * block_size, leaf_size),
+        )
+        if per_particle
+        else None
+    )
+    soft_sq_scalar = jnp.zeros((), dtype=dtype) if per_particle else softening_sq
+
     def _tile_body(local_acc, tile_data):
         tile_source_ids, tile_source_valid = tile_data
 
@@ -591,6 +636,13 @@ def _accumulate_target_block_tile_sequence(
             flat_src_mask = src_mask.reshape(
                 (leaf_batch * block_tile * block_size, leaf_size)
             )
+            flat_src_soft = (
+                leaf_softening_sq[safe_src_leaf_ids].reshape(
+                    (leaf_batch * block_tile * block_size, leaf_size)
+                )
+                if per_particle
+                else None
+            )
             flat_pair_valid = tile_source_valid.reshape(
                 (leaf_batch * block_tile * block_size)
             )
@@ -607,8 +659,11 @@ def _accumulate_target_block_tile_sequence(
                 flat_src_pos,
                 flat_src_mass,
                 flat_src_mask,
-                softening_sq=softening_sq,
+                softening_sq=soft_sq_scalar,
                 softening_kernel=softening_kernel,
+                target_softening_sq=flat_target_soft_base,
+                source_softening_sq=flat_src_soft,
+                softening_combine=softening_combine,
                 G=g_const,
                 compute_potential=False,
             )
@@ -722,6 +777,7 @@ def _compute_target_block_pairs_from_source_tiles(
     g_const: Array,
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     target_leaf_batch_size: int,
     target_block_tile_scan_unroll: int,
     target_block_batch_scan_unroll: int,
@@ -798,6 +854,12 @@ def _compute_target_block_pairs_from_source_tiles(
         raise ValueError("target_block_batch_scan_unroll must be positive")
 
     leaf_batch_offsets = jnp.arange(leaf_batch, dtype=INDEX_DTYPE)
+    per_particle = int(jnp.ndim(softening_sq)) == 1
+    leaf_soft_sq = (
+        jnp.where(leaf_mask, softening_sq[leaf_particle_idx], 0.0)
+        if per_particle
+        else None
+    )
 
     def _batch_body(batch_start):
         target_leaf_ids = batch_start + leaf_batch_offsets
@@ -806,6 +868,7 @@ def _compute_target_block_pairs_from_source_tiles(
 
         target_pos = leaf_positions[safe_target_leaf_ids]
         target_mask = leaf_mask[safe_target_leaf_ids] & target_active[:, None]
+        target_soft = leaf_soft_sq[safe_target_leaf_ids] if per_particle else None
 
         tile_source_ids_seq = source_leaf_ids_tiles[:, safe_target_leaf_ids, :, :]
         tile_source_valid_seq = (
@@ -824,6 +887,9 @@ def _compute_target_block_pairs_from_source_tiles(
             g_const=g_const,
             softening_sq=softening_sq,
             softening_kernel=softening_kernel,
+            target_softening_sq=target_soft,
+            leaf_softening_sq=leaf_soft_sq,
+            softening_combine=softening_combine,
             tile_unroll=tile_unroll,
             skip_empty_tiles=bool(skip_empty_tiles),
             componentwise_pairs=bool(componentwise_pairs),
@@ -880,6 +946,7 @@ def _compute_target_block_pairs_from_source_tiles(
     jax.jit,
     static_argnames=(
         "softening_kernel",
+        "softening_combine",
         "target_leaf_batch_size",
         "target_block_tile_size",
         "target_block_tile_scan_unroll",
@@ -901,6 +968,7 @@ def _compute_leaf_p2p_prepared_large_n_pairs_target_blocks_impl(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     target_leaf_batch_size: int,
     target_block_tile_size: int,
     target_block_tile_scan_unroll: int,
@@ -998,6 +1066,13 @@ def _compute_leaf_p2p_prepared_large_n_pairs_target_blocks_impl(
         dtype=INDEX_DTYPE,
     )
 
+    per_particle = int(jnp.ndim(softening_sq)) == 1
+    leaf_soft_sq = (
+        jnp.where(leaf_mask, softening_sq[leaf_particle_idx], 0.0)
+        if per_particle
+        else None
+    )
+
     def _batch_body(batch_start):
         target_leaf_ids = batch_start + leaf_batch_offsets
         target_active = target_leaf_ids < num_leaves
@@ -1005,6 +1080,7 @@ def _compute_leaf_p2p_prepared_large_n_pairs_target_blocks_impl(
 
         target_pos = leaf_positions[safe_target_leaf_ids]
         target_mask = leaf_mask[safe_target_leaf_ids] & target_active[:, None]
+        target_soft = leaf_soft_sq[safe_target_leaf_ids] if per_particle else None
 
         block_start = block_offsets[safe_target_leaf_ids]
         block_stop = block_offsets[safe_target_leaf_ids + as_index(1)]
@@ -1033,6 +1109,9 @@ def _compute_leaf_p2p_prepared_large_n_pairs_target_blocks_impl(
             g_const=g_const,
             softening_sq=softening_sq,
             softening_kernel=softening_kernel,
+            target_softening_sq=target_soft,
+            leaf_softening_sq=leaf_soft_sq,
+            softening_combine=softening_combine,
             tile_unroll=tile_unroll,
         )
         return jnp.where(target_active[:, None, None], target_leaf_acc, 0.0)
@@ -1058,6 +1137,7 @@ def _compute_leaf_p2p_prepared_large_n_pairs_target_blocks_impl(
     jax.jit,
     static_argnames=(
         "softening_kernel",
+        "softening_combine",
         "target_leaf_batch_size",
         "target_block_tile_size",
         "target_block_tile_scan_unroll",
@@ -1080,6 +1160,7 @@ def _compute_leaf_p2p_prepared_large_n_pairs_target_blocks_prepacked_impl(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     target_leaf_batch_size: int,
     target_block_tile_size: int,
     target_block_tile_scan_unroll: int,
@@ -1226,6 +1307,7 @@ def _compute_leaf_p2p_prepared_large_n_pairs_target_blocks_prepacked_impl(
         g_const=g_const,
         softening_sq=softening_sq,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
         target_leaf_batch_size=target_leaf_batch_size,
         target_block_tile_scan_unroll=target_block_tile_scan_unroll,
         target_block_batch_scan_unroll=target_block_batch_scan_unroll,
@@ -1238,6 +1320,7 @@ def _compute_leaf_p2p_prepared_large_n_pairs_target_blocks_prepacked_impl(
     jax.jit,
     static_argnames=(
         "softening_kernel",
+        "softening_combine",
         "target_leaf_batch_size",
         "target_block_tile_size",
         "target_block_tile_scan_unroll",
@@ -1259,6 +1342,7 @@ def _compute_leaf_p2p_prepared_large_n_pairs_target_blocks_tiled_impl(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     target_leaf_batch_size: int,
     target_block_tile_size: int,
     target_block_tile_scan_unroll: int,
@@ -1366,6 +1450,7 @@ def _compute_leaf_p2p_prepared_large_n_pairs_target_blocks_tiled_impl(
         g_const=g_const,
         softening_sq=softening_sq,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
         target_leaf_batch_size=target_leaf_batch_size,
         target_block_tile_scan_unroll=target_block_tile_scan_unroll,
         target_block_batch_scan_unroll=target_block_batch_scan_unroll,
@@ -1383,9 +1468,10 @@ def compute_leaf_p2p_accelerations_target_block_pairs_only(
     block_valid_mask: Array,
     *,
     G: Union[float, Array] = 1.0,
-    softening: float = 0.0,
+    softening: Union[float, Array] = 0.0,
     softening_sq: Optional[Union[float, Array]] = None,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     target_leaf_batch_size: int = 32,
     target_block_tile_size: int = 8,
     target_block_tile_scan_unroll: int = 1,
@@ -1463,10 +1549,13 @@ def compute_leaf_p2p_accelerations_target_block_pairs_only(
             masses,
         )
     )
-    softening_sq = jnp.asarray(
-        float(softening) ** 2 if softening_sq is None else softening_sq,
-        dtype=positions.dtype,
-    )
+    if softening_sq is None:
+        if is_per_particle_softening(softening):
+            softening_sq = jnp.asarray(softening, dtype=positions.dtype) ** 2
+        else:
+            softening_sq = jnp.asarray(float(softening) ** 2, dtype=positions.dtype)
+    else:
+        softening_sq = jnp.asarray(softening_sq, dtype=positions.dtype)
     use_tiled_overflow = int(block_source_leaf_ids.shape[0]) <= int(
         target_block_overflow_fast_max_blocks
     )
@@ -1488,6 +1577,7 @@ def compute_leaf_p2p_accelerations_target_block_pairs_only(
         G=G,
         softening_sq=softening_sq,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
         target_leaf_batch_size=int(target_leaf_batch_size),
         target_block_tile_size=int(target_block_tile_size),
         target_block_tile_scan_unroll=int(target_block_tile_scan_unroll),
@@ -1511,6 +1601,7 @@ def compute_leaf_p2p_accelerations_target_block_pairs_only(
     jax.jit,
     static_argnames=(
         "softening_kernel",
+        "softening_combine",
         "target_leaf_batch_size",
         "target_block_tile_size",
         "target_block_tile_scan_unroll",
@@ -1531,6 +1622,7 @@ def _compute_leaf_p2p_prepared_large_n_accel_only_target_blocks_impl(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     target_leaf_batch_size: int,
     target_block_tile_size: int,
     target_block_tile_scan_unroll: int,
@@ -1597,6 +1689,7 @@ def _compute_leaf_p2p_prepared_large_n_accel_only_target_blocks_impl(
         G=G,
         softening_sq=softening_sq,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
     )
     pair_acc = _compute_leaf_p2p_prepared_large_n_pairs_target_blocks_impl(
         positions,
@@ -1611,6 +1704,7 @@ def _compute_leaf_p2p_prepared_large_n_accel_only_target_blocks_impl(
         G=G,
         softening_sq=softening_sq,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
         target_leaf_batch_size=target_leaf_batch_size,
         target_block_tile_size=target_block_tile_size,
         target_block_tile_scan_unroll=target_block_tile_scan_unroll,
@@ -1623,6 +1717,7 @@ def _compute_leaf_p2p_prepared_large_n_accel_only_target_blocks_impl(
     jax.jit,
     static_argnames=(
         "softening_kernel",
+        "softening_combine",
         "edge_chunk_size",
         "chunks_per_superchunk",
         "chunk_scan_batch_size",
@@ -1648,6 +1743,7 @@ def _compute_leaf_p2p_prepared_large_n_accel_only_impl(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     edge_chunk_size: int,
     chunks_per_superchunk: int,
     chunk_scan_batch_size: int = 1,
@@ -1728,6 +1824,7 @@ def _compute_leaf_p2p_prepared_large_n_accel_only_impl(
         G=G,
         softening_sq=softening_sq,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
     )
     pair_acc = _compute_leaf_p2p_prepared_large_n_pairs_only_impl(
         positions,
@@ -1741,6 +1838,7 @@ def _compute_leaf_p2p_prepared_large_n_accel_only_impl(
         G=G,
         softening_sq=softening_sq,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
         edge_chunk_size=edge_chunk_size,
         chunks_per_superchunk=chunks_per_superchunk,
         chunk_scan_batch_size=chunk_scan_batch_size,

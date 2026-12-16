@@ -44,6 +44,7 @@ from yggdrax.tree import Tree
 
 from jaccpot.operators.symmetric_tensors import symmetric_multi_indices_3d
 from jaccpot.softening import (
+    is_per_particle_softening,
     masked_pair_factors,
     resolve_softening_kernel,
     softening_params_from_sq,
@@ -366,6 +367,10 @@ def compute_leaf_p2p_acc_derivatives(
     ValueError
         If ``max_derivative_order`` is below 1.
     """
+    if is_per_particle_softening(softening):
+        raise NotImplementedError(
+            "per-particle softening is not yet supported in jerk/time-derivative evaluation"
+        )
     order = int(max_derivative_order)
     if order < 1:
         raise ValueError("max_derivative_order must be at least 1")
@@ -441,6 +446,10 @@ def compute_targeted_p2p_acc_derivatives(
     tuple[Array, ...]
         ``max_derivative_order`` levels; level ``k`` has shape ``(T, 3, C_k)``.
     """
+    if is_per_particle_softening(softening):
+        raise NotImplementedError(
+            "per-particle softening is not yet supported in targeted jerk/time-derivative evaluation"
+        )
     dtype = positions_sorted.dtype
     if int(source_indices.shape[1]) == 0:
         return tuple(

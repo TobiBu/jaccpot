@@ -42,6 +42,7 @@ from jaccpot.nearfield._fast_lane import (
     compute_leaf_p2p_accelerations_radix_fast_lane,
 )
 from jaccpot.nearfield.near_field import compute_leaf_p2p_accelerations
+from jaccpot.softening import is_per_particle_softening, validate_softening
 
 from ._large_n_pipeline import evaluate_large_n_state
 from ._large_n_types import LargeNPreparedState
@@ -154,6 +155,7 @@ class EvaluateMixin(_EngineBase):
         jit_traversal: Optional[bool] = None,
         reuse_prepared_state: bool = False,
         max_acc_derivative_order: int = 0,
+        softening: Optional[Union[float, Float[Array, ""], Float[Array, "n"]]] = None,
     ) -> Union[
         Array,
         Tuple[Array, Array],
@@ -238,7 +240,10 @@ class EvaluateMixin(_EngineBase):
         state: Optional[FMMPreparedState] = None
         positions_arr = jnp.asarray(positions)
         masses_arr = jnp.asarray(masses)
-        if _contains_tracer((positions_arr, masses_arr)):
+        soft_eff: Union[float, Array] = (
+            self.softening if softening is None else softening
+        )
+        if _contains_tracer((positions_arr, masses_arr, soft_eff)):
             if bool(return_potential):
                 raise NotImplementedError(
                     "traced compute_accelerations fallback does not support return_potential=True"
@@ -247,6 +252,20 @@ class EvaluateMixin(_EngineBase):
                 raise NotImplementedError(
                     "traced compute_accelerations fallback does not support acceleration derivatives"
                 )
+            if is_per_particle_softening(soft_eff):
+                from jaccpot.autodiff import direct_sum_gravitational_acceleration
+
+                acc_all = direct_sum_gravitational_acceleration(
+                    positions_arr,
+                    masses_arr,
+                    G=self.G,
+                    softening=soft_eff,
+                    softening_kernel=self.softening_kernel,
+                    softening_combine=getattr(self, "softening_combine", None),
+                )
+                if target_indices is None:
+                    return acc_all
+                return acc_all[jnp.asarray(target_indices, dtype=INDEX_DTYPE)]
             target_positions = (
                 positions_arr
                 if target_indices is None
@@ -261,7 +280,7 @@ class EvaluateMixin(_EngineBase):
                     masses_arr,
                     eval_point,
                     G=self.G,
-                    softening=self.softening,
+                    softening=soft_eff,
                     softening_kernel=self.softening_kernel,
                 )
             )(target_positions)
@@ -270,6 +289,15 @@ class EvaluateMixin(_EngineBase):
                 bounds_key: tuple[Any, ...] = ("none",)
             else:
                 bounds_key = ("set", id(bounds[0]), id(bounds[1]))
+            softening_key: Any = (
+                ("none",)
+                if softening is None
+                else (
+                    ("arr", id(softening))
+                    if is_per_particle_softening(softening)
+                    else ("scalar", float(softening))
+                )
+            )
             cache_key = (
                 positions_arr.shape,
                 str(positions_arr.dtype),
@@ -283,6 +311,7 @@ class EvaluateMixin(_EngineBase):
                 None if refine_local is None else bool(refine_local),
                 None if max_refine_levels is None else int(max_refine_levels),
                 None if aspect_threshold is None else float(aspect_threshold),
+                softening_key,
             )
             state = self._prepared_state_cache_lookup(
                 key=cache_key,
@@ -302,6 +331,7 @@ class EvaluateMixin(_EngineBase):
                 refine_local=refine_local,
                 max_refine_levels=max_refine_levels,
                 aspect_threshold=aspect_threshold,
+                softening=softening,
             )
             if reuse_prepared_state and cache_key is not None:
                 self._prepared_state_cache_store(
@@ -438,6 +468,7 @@ class EvaluateMixin(_EngineBase):
                 jit_traversal=jit_traversal,
                 max_acc_derivative_order=derivative_order,
                 near_field_derivatives=near_field_derivatives,
+                softening_sorted=state.softening_sorted,
             )
         else:
             target_sorted_indices = jnp.asarray(
@@ -459,6 +490,7 @@ class EvaluateMixin(_EngineBase):
                 return_potential=return_potential,
                 max_acc_derivative_order=derivative_order,
                 near_field_derivatives=near_field_derivatives,
+                softening_sorted=state.softening_sorted,
             )
 
         self._record_force_scale_from_evaluation(
@@ -555,6 +587,7 @@ class EvaluateMixin(_EngineBase):
         jit_traversal: bool = True,
         nearfield_mode_override: Optional[str] = None,
         nearfield_reverse_options: Optional[Any] = None,
+        softening_sorted: Optional[Float[Array, "n"]] = None,
     ) -> Array:
         """Evaluate accelerations for updated sorted positions on a fixed topology.
 
@@ -647,6 +680,9 @@ class EvaluateMixin(_EngineBase):
         tracing_targets = isinstance(positions_sorted_arr, Tracer) or isinstance(
             resolved_target_indices, Tracer
         )
+        eff_softening_sorted = (
+            state.softening_sorted if softening_sorted is None else softening_sorted
+        )
         if resolved_target_indices is None or tracing_targets:
             evaluation = _evaluate_prepared_tree(
                 fmm=self,
@@ -671,6 +707,7 @@ class EvaluateMixin(_EngineBase):
                 max_acc_derivative_order=0,
                 nearfield_mode_override=nearfield_mode_override,
                 nearfield_reverse_options=nearfield_reverse_options,
+                softening_sorted=eff_softening_sorted,
             )
         else:
             target_sorted_indices = jnp.asarray(
@@ -691,6 +728,7 @@ class EvaluateMixin(_EngineBase):
                 target_sorted_indices=target_sorted_indices,
                 return_potential=False,
                 max_acc_derivative_order=0,
+                softening_sorted=eff_softening_sorted,
             )
 
         if jnp.issubdtype(state.input_dtype, jnp.floating):
@@ -719,6 +757,7 @@ class EvaluateMixin(_EngineBase):
         grad_plan: Optional["LargeNGradPlan"] = None,
         grad_config: Optional[GradConfig] = None,
         force_params: Optional[ForceParams] = None,
+        softening: Optional[Union[float, Float[Array, ""], Float[Array, "n"]]] = None,
     ) -> Array:
         """Exact fixed-topology gradients of the FMM force w.r.t. positions/masses.
 
@@ -810,6 +849,21 @@ class EvaluateMixin(_EngineBase):
         # GradConfig fields effective for exactly this call.
         with grad_option_overrides(options):
             if isinstance(state, LargeNPreparedState):
+                resolved_force_params = force_params
+                if softening is not None:
+                    if force_params is not None:
+                        raise ValueError(
+                            "Pass either force_params or softening to "
+                            "differentiable_accelerations, not both."
+                        )
+                    validate_softening(
+                        softening, num_particles=int(jnp.asarray(positions).shape[0])
+                    )
+                    soft_arr = jnp.asarray(softening)
+                    resolved_force_params = ForceParams(
+                        G=float(self.G),
+                        eps2=soft_arr * soft_arr,
+                    )
                 return self._differentiable_accelerations_large_n(
                     state,
                     positions,
@@ -817,7 +871,7 @@ class EvaluateMixin(_EngineBase):
                     target_indices=target_indices,
                     grad_plan=grad_plan,
                     options=options,
-                    force_params=force_params,
+                    force_params=resolved_force_params,
                 )
             if force_params is not None:
                 raise NotImplementedError(
@@ -832,6 +886,7 @@ class EvaluateMixin(_EngineBase):
                 target_indices=target_indices,
                 jit_traversal=jit_traversal,
                 options=options,
+                softening=softening,
             )
 
     def differentiable_step_fn(
@@ -1310,6 +1365,7 @@ class EvaluateMixin(_EngineBase):
         target_indices: Optional[Array],
         jit_traversal: bool,
         options: Any,
+        softening: Optional[Union[float, Float[Array, ""], Float[Array, "n"]]] = None,
     ) -> Array:
         """Differentiable evaluation on a radix ``FMMPreparedState``.
 
@@ -1364,6 +1420,19 @@ class EvaluateMixin(_EngineBase):
                 f"only; got {getattr(state, 'expansion_basis', None)!r}."
             )
         positions_sorted, masses_sorted = self._sorted_inputs(state, positions, masses)
+        softening_sorted: Optional[Array] = getattr(state, "softening_sorted", None)
+        if softening is not None:
+            per_particle = validate_softening(
+                softening,
+                num_particles=int(positions_sorted.shape[0]),
+            )
+            soft_arr = jnp.asarray(softening, dtype=state.working_dtype)
+            if per_particle:
+                softening_sorted = soft_arr[self._forward_permutation(state)]
+            else:
+                softening_sorted = jnp.broadcast_to(
+                    soft_arr, (int(positions_sorted.shape[0]),)
+                )
         # The seam already returns accelerations in the original input order.
         return self._evaluate_prepared_state_at_positions_sorted(
             state,
@@ -1373,6 +1442,7 @@ class EvaluateMixin(_EngineBase):
             jit_traversal=jit_traversal,
             nearfield_mode_override=options.nearfield_lane,
             nearfield_reverse_options=options.reverse,
+            softening_sorted=softening_sorted,
         )
 
     def _evaluate_leaf_major_nearfield(
@@ -1386,6 +1456,7 @@ class EvaluateMixin(_EngineBase):
         max_leaf_size: int,
         return_potential: bool,
         reverse_options: Optional[Any] = None,
+        softening_sorted: Optional[Float[Array, "n"]] = None,
     ) -> Array:
         """Near field via the leaf-major radix fast lane instead of the edge list.
 
@@ -1447,13 +1518,25 @@ class EvaluateMixin(_EngineBase):
             max_leaf_size=int(max_leaf_size),
             **nearfield_topology_arrays(tree, neighbor_list, nearfield_interop),
         )
+        soft_arg: Union[float, Array] = (
+            softening_sorted
+            if softening_sorted is not None
+            else (
+                jnp.asarray(self.softening, dtype=positions.dtype)[
+                    tree.particle_indices
+                ]
+                if is_per_particle_softening(self.softening)
+                else float(self.softening)
+            )
+        )
         return compute_leaf_p2p_accelerations_radix_fast_lane(
             positions_sorted=positions,
             masses_sorted=masses,
             payload=payload,
             G=self.G,
-            softening=float(self.softening),
+            softening=soft_arg,
             softening_kernel=self.softening_kernel,
+            softening_combine=getattr(self, "softening_combine", None),
             return_potential=False,
             use_pallas=bool(getattr(self, "use_pallas", False)),
             differentiable=True,
@@ -1494,6 +1577,7 @@ class EvaluateMixin(_EngineBase):
         return_potential: bool = False,
         nearfield_mode_override: Optional[str] = None,
         nearfield_reverse_options: Optional[Any] = None,
+        softening_sorted: Optional[Float[Array, "n"]] = None,
     ) -> Union[Array, Tuple[Array, Array]]:
         """Combine far- and near-field effects for leaf particles.
 
@@ -1598,6 +1682,11 @@ class EvaluateMixin(_EngineBase):
             if nearfield_mode_override is not None
             else self._resolve_nearfield_mode(num_particles=int(positions.shape[0]))
         )
+        soft_sorted_eff = softening_sorted
+        if soft_sorted_eff is None and is_per_particle_softening(self.softening):
+            soft_sorted_eff = jnp.asarray(self.softening, dtype=positions.dtype)[
+                tree.particle_indices
+            ]
         if nearfield_mode == "fast_lane":
             near = self._evaluate_leaf_major_nearfield(
                 tree,
@@ -1608,6 +1697,7 @@ class EvaluateMixin(_EngineBase):
                 max_leaf_size=resolved_max_leaf,
                 return_potential=return_potential,
                 reverse_options=nearfield_reverse_options,
+                softening_sorted=soft_sorted_eff,
             )
         else:
             nearfield_view = (
@@ -1625,8 +1715,11 @@ class EvaluateMixin(_EngineBase):
                 positions,
                 masses,
                 G=self.G,
-                softening=self.softening,
+                softening=(
+                    soft_sorted_eff if soft_sorted_eff is not None else self.softening
+                ),
                 softening_kernel=self.softening_kernel,
+                softening_combine=getattr(self, "softening_combine", None),
                 max_leaf_size=resolved_max_leaf,
                 return_potential=return_potential,
                 nearfield_mode=nearfield_mode,
@@ -1706,6 +1799,7 @@ class EvaluateMixin(_EngineBase):
         ] = None,
         max_leaf_size: Optional[int] = None,
         return_potential: bool = False,
+        softening_sorted: Optional[Float[Array, "n"]] = None,
     ) -> Union[Array, Tuple[Array, Array]]:
         """JIT-compiled variant of :meth:`evaluate_tree`.
 
@@ -1814,6 +1908,11 @@ class EvaluateMixin(_EngineBase):
             else nearfield_interop
         )
 
+        soft_sorted_eff = softening_sorted
+        if soft_sorted_eff is None and is_per_particle_softening(self.softening):
+            soft_sorted_eff = jnp.asarray(self.softening, dtype=setup.positions.dtype)[
+                tree.particle_indices
+            ]
         return _evaluate_tree_compiled_impl(
             tree,
             setup.positions,
@@ -1874,8 +1973,10 @@ class EvaluateMixin(_EngineBase):
             jnp.zeros((setup.leaf_nodes.shape[0], 0, 0), dtype=INDEX_DTYPE),
             jnp.zeros((setup.leaf_nodes.shape[0], 0, 0), dtype=bool),
             G=self.G,
-            softening=self.softening,
+            softening=(0.0 if soft_sorted_eff is not None else float(self.softening)),
             softening_kernel=self.softening_kernel,
+            softening_combine=getattr(self, "softening_combine", None),
+            softening_sorted=soft_sorted_eff,
             order=order,
             expansion_basis=self.expansion_basis,
             max_leaf_size=setup.max_leaf_size,

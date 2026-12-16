@@ -88,11 +88,13 @@ class OdisseoFMMCoupler:
     # worked stops working (audit E.5).
     _prepared_state: Optional[PreparedStateLike] = None
     _masses: Optional[Array] = None
+    _softening: Optional[Union[float, Array]] = None
 
     def clear(self: "OdisseoFMMCoupler") -> None:
         """Drop the cached prepared-state payload."""
         self._prepared_state = None
         self._masses = None
+        self._softening = None
 
     def prepare(
         self: "OdisseoFMMCoupler",
@@ -102,6 +104,7 @@ class OdisseoFMMCoupler:
         bounds: Optional[Tuple[Float[Array, "3"], Float[Array, "3"]]] = None,
         leaf_size: Optional[int] = None,
         max_order: Optional[int] = None,
+        softening: Optional[Union[float, Array]] = None,
     ) -> PreparedStateLike:
         """Prepare source tree/interactions from an ODISSEO primitive state.
 
@@ -143,9 +146,11 @@ class OdisseoFMMCoupler:
             bounds=bounds,
             leaf_size=self.leaf_size if leaf_size is None else int(leaf_size),
             max_order=self.max_order if max_order is None else int(max_order),
+            softening=softening,
         )
         self._prepared_state = state_prepared
         self._masses = jnp.asarray(masses)
+        self._softening = softening
         return state_prepared
 
     def accelerations(
@@ -159,6 +164,7 @@ class OdisseoFMMCoupler:
         bounds: Optional[Tuple[Float[Array, "3"], Float[Array, "3"]]] = None,
         differentiable: bool = False,
         grad_config: Optional[GradConfig] = None,
+        softening: Optional[Union[float, Array]] = None,
     ) -> Union[Array, Tuple[Array, Array]]:
         """Evaluate accelerations for all particles or active targets only.
 
@@ -219,7 +225,11 @@ class OdisseoFMMCoupler:
             If the prepared state is missing after a successful prepare. A
             defensive invariant check, not a reachable user error.
         """
-        traced = _contains_tracer(state) or _contains_tracer(masses)
+        traced = (
+            _contains_tracer(state)
+            or _contains_tracer(masses)
+            or _contains_tracer(softening)
+        )
         if traced and not differentiable:
             raise NotImplementedError(
                 "OdisseoFMMCoupler.accelerations received traced positions or "
@@ -249,7 +259,12 @@ class OdisseoFMMCoupler:
                     raise ValueError(
                         "masses must be provided on first prepare/evaluation"
                     )
-                self.prepare(state, masses_arr, bounds=bounds)
+                self.prepare(
+                    state,
+                    masses_arr,
+                    bounds=bounds,
+                    softening=self._softening if softening is None else softening,
+                )
             prepared_state = self._prepared_state
             if prepared_state is None:
                 raise RuntimeError("prepared state is unexpectedly missing")
@@ -267,6 +282,7 @@ class OdisseoFMMCoupler:
                 jnp.asarray(masses_arr),
                 target_indices=active_indices,
                 grad_config=grad_config,
+                softening=softening,
             )
 
         if rebuild_sources or self._prepared_state is None:
@@ -277,6 +293,7 @@ class OdisseoFMMCoupler:
                 state,
                 masses_arr,
                 bounds=bounds,
+                softening=self._softening if softening is None else softening,
             )
         prepared_state = self._prepared_state
         if prepared_state is None:

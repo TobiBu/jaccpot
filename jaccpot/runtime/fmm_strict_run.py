@@ -1497,7 +1497,12 @@ class StrictRunMixin(_EngineBase):
         ):
             step_params = StepParams(
                 force=(
-                    ForceParams(G=float(self.G), eps2=float(self.softening) ** 2)
+                    FusedForceProvider(
+                        self,
+                        leaf_size=int(leaf_size),
+                        max_order=int(max_order),
+                        theta=theta,
+                    ).params()
                     if force_resolved is None
                     else force_resolved
                 ),

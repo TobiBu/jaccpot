@@ -1147,6 +1147,7 @@ def direct_sum_step_fn(
     G: Union[float, Array] = 1.0,
     softening: Union[float, Array] = 0.0,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
 ) -> Callable[..., tuple[Array, None]]:
     """The softened O(N^2) direct sum as a ``step_fn``.
 
@@ -1186,11 +1187,25 @@ def direct_sum_step_fn(
     def step(
         positions: Array, masses: Array, params: Any = None, aux: Any = None
     ) -> tuple[Array, None]:
+        from jaccpot.softening import is_per_particle_softening
+
         del aux  # nothing to fold: the direct sum has no capacity
         g, eps = G, softening
         force = params.force if isinstance(params, StepParams) else params
         if force is not None:
             g, eps = force.G, jnp.sqrt(jnp.asarray(force.eps2))
+        if is_per_particle_softening(eps):
+            from jaccpot.autodiff import direct_sum_gravitational_acceleration
+
+            acc = direct_sum_gravitational_acceleration(
+                positions,
+                masses,
+                G=g,
+                softening=eps,
+                softening_kernel=softening_kernel,
+                softening_combine=softening_combine,
+            )
+            return acc, None
         acc = jax.vmap(
             lambda point: direct_sum(
                 positions,

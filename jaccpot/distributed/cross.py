@@ -4266,7 +4266,14 @@ def cross_near_acceleration(
         leafpair_chunk_capacity,
         nearfield_leafpair_csr_pallas,
     )
+    from jaccpot.softening import is_per_particle_softening
 
+    if is_per_particle_softening(softening_sq):
+        raise NotImplementedError(
+            "Distributed cross_near_acceleration does not yet support "
+            "per-particle softening (halo softening exchange is deferred to "
+            "a follow-up PR)."
+        )
     if with_force_scale and with_potential:
         raise ValueError("with_force_scale and with_potential share the fourth lane")
     if accum is None:
@@ -4505,7 +4512,14 @@ def cross_near_acceleration_direct(
     from jaccpot.pallas.nearfield_leafpair_csr import (
         nearfield_leafpair_csr_sorted_direct_pallas,
     )
+    from jaccpot.softening import is_per_particle_softening
 
+    if is_per_particle_softening(softening_sq):
+        raise NotImplementedError(
+            "Distributed cross_near_acceleration_direct does not yet support "
+            "per-particle softening (halo softening exchange is deferred to "
+            "a follow-up PR)."
+        )
     if with_force_scale and with_potential:
         raise ValueError("with_force_scale and with_potential share the fourth lane")
     idx = jnp.int32

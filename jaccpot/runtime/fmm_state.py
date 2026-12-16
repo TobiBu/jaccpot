@@ -35,6 +35,7 @@ from yggdrax.tree import Tree
 
 from jaccpot._jax_compat import Tracer
 from jaccpot.downward.local_expansions import TreeDownwardData
+from jaccpot.softening import is_per_particle_softening, validate_softening
 from jaccpot.upward.tree_expansions import TreeUpwardData
 
 from ..config import FMMPreset
@@ -431,7 +432,7 @@ class FMMResolvedConfig:
 
     theta: float
     G: float
-    softening: float
+    softening: Union[float, Array]
     working_dtype: Optional[DTypeLike]
     tree: TreeBuilderConfig
     traversal: TraversalExecutionConfig
@@ -631,7 +632,7 @@ def _resolve_fmm_config(
     *,
     theta: float,
     G: float,
-    softening: float,
+    softening: Union[float, Array],
     working_dtype: Optional[DTypeLike],
     tree_build_mode: Optional[str],
     target_leaf_particles: Optional[int],
@@ -787,11 +788,18 @@ def _resolve_fmm_config(
     )
 
     preset_name = preset_config.name if preset_config is not None else None
+    if is_per_particle_softening(softening) or isinstance(softening, Tracer):
+        validate_softening(softening)
+        resolved_softening: Union[float, Array] = jnp.asarray(softening)
+    else:
+        resolved_softening = float(softening)
+        if resolved_softening < 0.0:
+            raise ValueError(f"softening must be >= 0, got {resolved_softening}")
 
     return FMMResolvedConfig(
         theta=float(theta),
         G=float(G),
-        softening=float(softening),
+        softening=resolved_softening,
         working_dtype=working_dtype,
         tree=tree_config,
         traversal=traversal_cfg,
@@ -1205,6 +1213,7 @@ class FMMPreparedState:
     nearfield_chunk_unique_indices: Optional[Array]
     force_scale_nodes: Optional[Array]
     execution_backend: str = "radix"
+    softening_sorted: Optional[Array] = None
 
     @property
     def positions_sorted(self: "FMMPreparedState") -> Array:
@@ -1295,6 +1304,7 @@ class FMMPreparedState:
             self.nearfield_chunk_group_ids,
             self.nearfield_chunk_unique_indices,
             self.force_scale_nodes,
+            self.softening_sorted,
         )
         aux = (
             int(self.max_leaf_size),
@@ -1337,7 +1347,9 @@ class FMMPreparedState:
             nearfield_chunk_group_ids,
             nearfield_chunk_unique_indices,
             force_scale_nodes,
+            *trailing,
         ) = children
+        softening_sorted = trailing[0] if trailing else None
         return cls(
             tree=tree,
             upward=upward,
@@ -1361,6 +1373,7 @@ class FMMPreparedState:
             nearfield_chunk_unique_indices=nearfield_chunk_unique_indices,
             force_scale_nodes=force_scale_nodes,
             execution_backend=str(execution_backend),
+            softening_sorted=softening_sorted,
         )
 
 

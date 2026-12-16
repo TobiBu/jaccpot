@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 import jax.numpy as jnp
 from jax import lax
 from jaxtyping import Array, Float
 
 from jaccpot.softening import (
+    combine_pair_softening_params,
     masked_pair_factors,
+    per_particle_softening_params,
+    resolve_softening_combine,
     resolve_softening_kernel,
     softening_params,
+    validate_softening,
 )
 
 
@@ -21,12 +25,14 @@ def direct_sum_gravitational_acceleration(
     *,
     theta: float = 0.6,
     G: float = 1.0,
-    softening: float = 1e-3,
+    softening: Union[float, Array] = 1e-3,
     bounds: Optional[Tuple[Float[Array, "3"], Float[Array, "3"]]] = None,
     leaf_size: int = 16,
     max_order: int = 4,
     softening_kernel: Optional[str] = None,
-) -> Array:
+    softening_combine: Optional[str] = None,
+    return_potential: bool = False,
+) -> Union[Array, Tuple[Array, Array]]:
     """Gravitational accelerations by direct O(N^2) summation, differentiably.
 
     Renamed from ``differentiable_gravitational_acceleration`` (audit 2.4). The old
@@ -58,10 +64,9 @@ def direct_sum_gravitational_acceleration(
         **Ignored.** Accepted for signature compatibility with the FMM.
     G : float
         Gravitational constant, applied as a plain multiplier.
-    softening : float
-        Plummer softening length. Added in quadrature, so a coincident pair is
-        finite for any nonzero value; at ``softening == 0`` a coincident pair is a
-        genuine singularity that this function does not guard.
+    softening : Union[float, Array]
+        Plummer-equivalent softening length, either a scalar or a 1D array of
+        shape ``(N,)`` for per-particle softening.
     bounds : Optional[Tuple[Float[Array, '3'], Float[Array, '3']]]
         **Ignored.** Accepted for signature compatibility with the FMM.
     leaf_size : int
@@ -73,11 +78,18 @@ def direct_sum_gravitational_acceleration(
     softening_kernel : Optional[str]
         The pair kernel (:mod:`jaccpot.softening`); ``None`` gives the default.
         ``softening`` is the Plummer-equivalent length for every kernel.
+    softening_combine : Optional[str]
+        Symmetric pairwise combining rule when ``softening`` is 1D
+        (``"max"`` or ``"mean"``; ``None`` gives ``"max"``).
+    return_potential : bool
+        When ``True``, also return per-particle potentials ``[N]`` computed with
+        the exact same pair kernel and combining rule (self excluded).
 
     Returns
     -------
-    Array
-        Accelerations ``[N, 3]``, in the input particle order.
+    Union[Array, Tuple[Array, Array]]
+        Accelerations ``[N, 3]`` in input order, or ``(accelerations, potential)``
+        when ``return_potential=True``.
 
     Notes
     -----
@@ -98,21 +110,53 @@ def direct_sum_gravitational_acceleration(
     # FMM-shaped args accepted for API parity only; direct sum ignores them.
     del theta, bounds, leaf_size, max_order
 
+    n = int(positions.shape[0])
+    per_particle = validate_softening(softening, num_particles=n)
+    combine = resolve_softening_combine(softening_combine)
     diffs = positions[:, None, :] - positions[None, :, :]
     kernel = resolve_softening_kernel(softening_kernel)
-    if kernel == "plummer":
-        dist2 = jnp.sum(diffs * diffs, axis=-1) + softening**2
-        inv_dist = jnp.where(dist2 > 0, jnp.power(dist2, -0.5), 0.0)
-        inv_dist3 = inv_dist**3
+
+    if not per_particle and not return_potential:
+        if kernel == "plummer":
+            dist2 = jnp.sum(diffs * diffs, axis=-1) + softening**2
+            inv_dist = jnp.where(dist2 > 0, jnp.power(dist2, -0.5), 0.0)
+            inv_dist3 = inv_dist**3
+        else:
+            r2 = jnp.sum(diffs * diffs, axis=-1)
+            params = softening_params(kernel, softening, positions.dtype)
+            inv_dist3 = masked_pair_factors(r2, r2 > 0, params, kernel)[0]
+        weights = masses[None, :] * inv_dist3
+        weights = weights * (1.0 - jnp.eye(n, dtype=positions.dtype))
+        return -G * jnp.einsum(
+            "ij,ijk->ik", weights, diffs, precision=lax.Precision.HIGHEST
+        )
+
+    r2 = jnp.sum(diffs * diffs, axis=-1)
+    off_diag = ~jnp.eye(n, dtype=bool)
+    if per_particle:
+        pp = per_particle_softening_params(
+            kernel, softening, combine=combine, dtype=positions.dtype
+        )
+        params = combine_pair_softening_params(
+            pp[:, None, 0],
+            pp[:, None, 1],
+            pp[None, :, 0],
+            pp[None, :, 1],
+            kernel,
+            combine,
+        )
     else:
-        r2 = jnp.sum(diffs * diffs, axis=-1)
         params = softening_params(kernel, softening, positions.dtype)
-        inv_dist3 = masked_pair_factors(r2, r2 > 0, params, kernel)[0]
-    weights = masses[None, :] * inv_dist3
-    weights = weights * (1.0 - jnp.eye(positions.shape[0], dtype=positions.dtype))
-    return -G * jnp.einsum(
-        "ij,ijk->ik", weights, diffs, precision=lax.Precision.HIGHEST
+    active = off_diag & ((r2 > 0.0) | (params[0] > 0.0))
+    inv_dist3, psi, _ = masked_pair_factors(
+        r2, active, params, kernel, potential=bool(return_potential)
     )
+    weights = masses[None, :] * inv_dist3
+    acc = -G * jnp.einsum("ij,ijk->ik", weights, diffs, precision=lax.Precision.HIGHEST)
+    if not return_potential:
+        return acc
+    pot = -G * jnp.einsum("ij,j->i", psi, masses, precision=lax.Precision.HIGHEST)
+    return acc, pot
 
 
 __all__ = ["direct_sum_gravitational_acceleration"]

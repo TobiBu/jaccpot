@@ -61,7 +61,7 @@ import numpy as np
 from beartype.typing import Callable, Tuple
 from jaxtyping import Array
 
-from ..softening import support_factor
+from ..softening import is_per_particle_softening, support_factor
 from ._lane_platform import on_lane_platform, on_lane_platform_of_solver
 from ._large_n_pipeline import evaluate_large_n_potential, evaluate_large_n_state
 from ._large_n_types import LargeNPreparedState
@@ -876,13 +876,19 @@ class FusedForceProvider:
         return float(self.engine.theta if self.theta is None else self.theta)
 
     def params(self) -> ForceParams:
-        """The engine's own force parameters, static.
+        """The engine's own force parameters.
 
         Returns
         -------
         ForceParams
-            ``ForceParams(G, softening**2)`` as Python floats.
+            ``ForceParams(G, softening**2)`` as Python floats for scalar
+            softening, or with a 1D ``eps2`` array for per-particle softening.
         """
+        if is_per_particle_softening(self.engine.softening):
+            soft_arr = jnp.asarray(
+                self.engine.softening, dtype=self.engine.working_dtype
+            )
+            return ForceParams(G=float(self.engine.G), eps2=soft_arr * soft_arr)
         return ForceParams(
             G=float(self.engine.G), eps2=float(self.engine.softening) ** 2
         )
@@ -934,6 +940,11 @@ class FusedForceProvider:
             parts = parts + (self.template.key(),)
         if _cubic_bounds_active(getattr(engine, "_tree_cubic_bounds", False)):
             parts = parts + ("cubic_bounds",)
+        if is_per_particle_softening(getattr(engine, "softening", 0.0)):
+            parts = parts + (
+                "per_particle_softening",
+                str(getattr(engine, "softening_combine", "max")),
+            )
         return parts
 
     # ----------------------------------------------------------------------
@@ -1909,7 +1920,7 @@ class FusedForceProvider:
         if k <= 0.0:
             return None
         floor = float(engine._walk_separation_floor())
-        return max((floor / k) ** 2, float(engine.softening) ** 2)
+        return max((floor / k) ** 2, float(engine.softening_max) ** 2)
 
     def params_overflow(
         self, params: Optional[Union[ForceParams, StepParams]]
@@ -1938,8 +1949,9 @@ class FusedForceProvider:
         if _is_static(force.eps2):
             return jnp.uint32(OVERFLOW_PARAMS if float(force.eps2) > limit else 0)
         eps2 = jnp.asarray(force.eps2)
+        eps2_max = jnp.max(eps2) if eps2.ndim > 0 else eps2
         return jnp.where(
-            eps2 > jnp.asarray(limit, eps2.dtype),
+            eps2_max > jnp.asarray(limit, eps2.dtype),
             jnp.uint32(OVERFLOW_PARAMS),
             jnp.uint32(0),
         )
@@ -1974,6 +1986,7 @@ class FusedForceProvider:
         own = self.params()
         if (
             force.is_static()
+            and own.is_static()
             and float(force.G) == own.G
             and float(force.eps2) == own.eps2
         ):

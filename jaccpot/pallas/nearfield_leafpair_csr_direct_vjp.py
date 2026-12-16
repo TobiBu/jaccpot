@@ -101,8 +101,12 @@ from jaccpot.pallas.nearfield_leafpair_csr import (
     nearfield_leafpair_csr_sorted_direct_pallas,
 )
 from jaccpot.softening import (
+    combine_pair_softening_params,
     masked_pair_factors,
     pair_softening_sq_derivative,
+    pair_softening_sq_weights,
+    per_particle_softening_params_from_sq,
+    resolve_softening_combine,
     resolve_softening_kernel,
     softening_params,
     softening_params_from_sq,
@@ -159,6 +163,8 @@ def _nearfield_direct_rev_kernel(
     subtile: int,
     source_tile: int,
     softening_kernel: str,
+    per_particle_softening: bool = False,
+    softening_combine: str = "max",
 ) -> None:
     """One target subtile of one leaf: its row's piece (and self term) in reverse.
 
@@ -229,16 +235,20 @@ def _nearfield_direct_rev_kernel(
         lane = lax.broadcasted_iota(jnp.int32, (bt,), 0)
         lane_idx = off + lane
         tvalid = lane_idx < tcount
-        soft = softening_ref[0]
-        soft_params = (soft, softening_ref[1])
+        if per_particle_softening:
+            ts0 = softening_ref[rows, 0]
+            ts1 = softening_ref[rows, 1]
+            soft = None
+            soft_params = None
+        else:
+            ts0 = None
+            ts1 = None
+            soft = softening_ref[0]
+            soft_params = (soft, softening_ref[1])
         s_lane = lax.broadcasted_iota(jnp.int32, (bs,), 0)
         acc0 = tuple(jnp.zeros((bt, bs), tx.dtype) for _ in range(9))
 
         def _range_pass(sstart, scount, acc, exclude_lane=None):
-            # Bs sources per iteration, read as vectors. A tile may run past the
-            # range (into the next leaf's particles or the tables' zero padding,
-            # never past it: they hold Wpad >= Bs extra rows); those sources are
-            # masked like the target lanes past the count.
             def _block(b, acc):
                 j0 = b * bs
                 srows = pl.ds(sstart + j0, bs)
@@ -254,15 +264,29 @@ def _nearfield_direct_rev_kernel(
                 dy = ty[:, None] - sy
                 dz = tz[:, None] - sz
                 r_sq = dx * dx + dy * dy + dz * dz
-                # a pair at zero softened distance (coincident particles, no
-                # softening) adds nothing, as in the forward's lean pair body; the
-                # self pass drops the diagonal explicitly: its own and source-side
-                # terms cancel only in exact arithmetic
-                active = tvalid[:, None] & (j < scount) & ((r_sq > 0.0) | (soft > 0.0))
+                if per_particle_softening:
+                    ss0 = softening_ref[srows, 0][None, :]
+                    ss1 = softening_ref[srows, 1][None, :]
+                    pair_soft_params = combine_pair_softening_params(
+                        ts0[:, None],
+                        ts1[:, None],
+                        ss0,
+                        ss1,
+                        softening_kernel,
+                        softening_combine,
+                    )
+                    pair_soft0 = pair_soft_params[0]
+                else:
+                    ss0 = None
+                    pair_soft_params = soft_params
+                    pair_soft0 = soft
+                active = (
+                    tvalid[:, None] & (j < scount) & ((r_sq > 0.0) | (pair_soft0 > 0.0))
+                )
                 if exclude_lane is not None:
                     active = active & (exclude_lane[:, None] != j)
                 g, _, dgr = masked_pair_factors(
-                    r_sq, active, soft_params, softening_kernel, derivative=True
+                    r_sq, active, pair_soft_params, softening_kernel, derivative=True
                 )
                 if softening_kernel == "plummer":
                     # d/d(eps^2) (r^2 + eps^2)^(-3/2) = (1/2) (1/r) dg/dr
@@ -271,14 +295,24 @@ def _nearfield_direct_rev_kernel(
                     dge = jnp.where(
                         active,
                         pair_softening_sq_derivative(
-                            jnp.where(active, r_sq, 1.0), soft_params, softening_kernel
+                            jnp.where(active, r_sq, 1.0),
+                            pair_soft_params,
+                            softening_kernel,
                         ),
                         0.0,
                     )
                 cd = cx[:, None] * dx + cy[:, None] * dy + cz[:, None] * dz
                 qd = qx * dx + qy * dy + qz * dz
                 mcd = sm * cd
-                tidal = dgr * (mcd - tm[:, None] * qd)
+                diff_cd = mcd - tm[:, None] * qd
+                tidal = dgr * diff_cd
+                if per_particle_softening:
+                    w_t, _ = pair_softening_sq_weights(
+                        ts0[:, None], ss0, softening_combine
+                    )
+                    soft_term = diff_cd * dge * w_t
+                else:
+                    soft_term = mcd * dge
                 terms = (
                     sm * g,  # m_q g: the sink's own term, times -G c_p
                     g * qx,  # g c_q: p as a source of q, times G m_p
@@ -288,7 +322,7 @@ def _nearfield_direct_rev_kernel(
                     tidal * dy,
                     tidal * dz,
                     g * qd,  # the mass cotangent over G
-                    mcd * dge,  # the softening cotangent over -G
+                    soft_term,  # the softening cotangent over -G
                 )
                 return tuple(a + t for a, t in zip(acc, terms))
 
@@ -369,6 +403,7 @@ def _direct_rev_call(
     interpret: bool,
     softening_kernel: str,
     name: str,
+    softening_combine: str = "max",
 ) -> list:
     """One launch of :func:`_nearfield_direct_rev_kernel` over every leaf.
 
@@ -419,10 +454,16 @@ def _direct_rev_call(
         The lanes plus this launch's sums.
     """
     num_leaves = int(row_start.shape[0])  # the target leaves: leaf_start's first T
+    per_particle = int(jnp.ndim(softening)) == 2
 
     def _kernel(*refs):
         return _nearfield_direct_rev_kernel(
-            *refs, subtile=bt, source_tile=bs, softening_kernel=softening_kernel
+            *refs,
+            subtile=bt,
+            source_tile=bs,
+            softening_kernel=softening_kernel,
+            per_particle_softening=per_particle,
+            softening_combine=softening_combine,
         )
 
     def _full(arr: Array) -> Any:
@@ -442,7 +483,7 @@ def _direct_rev_call(
         g,
     ]
     in_specs = [_full(o) for o in operands[:8]] + [
-        pl.BlockSpec((2,), lambda t, sub: (0,)),
+        _full(softening) if per_particle else pl.BlockSpec((2,), lambda t, sub: (0,)),
         pl.BlockSpec((1,), lambda t, sub: (0,)),
     ]
     in_specs += [_full(lane) for lane in lanes]
@@ -457,7 +498,11 @@ def _direct_rev_call(
             num_warps=int(num_warps), num_stages=int(num_stages)
         ),
         interpret=bool(interpret),
-        name=name + ("" if softening_kernel == "plummer" else "_" + softening_kernel),
+        name=(
+            name
+            + ("" if softening_kernel == "plummer" else "_" + softening_kernel)
+            + (f"_pps_{softening_combine}" if per_particle else "")
+        ),
     )(*operands, *lanes)
     return list(out)
 
@@ -485,6 +530,7 @@ def nearfield_leafpair_csr_sorted_direct_reverse_pallas(
     num_stages: int = 1,
     include_self: bool = True,
     num_target_leaves: int | None = None,
+    softening_combine: Optional[str] = None,
 ) -> tuple[Array, Array, Array, Array]:
     """Adjoint of the direct CSR near field's accelerations, on the sorted layout.
 
@@ -620,10 +666,9 @@ def nearfield_leafpair_csr_sorted_direct_reverse_pallas(
     if num_warps is None:
         num_warps = max(1, bt // 32)
     kernel_name = resolve_softening_kernel(softening_kernel)
+    combine_rule = resolve_softening_combine(softening_combine)
+    per_particle = int(jnp.ndim(softening_sq)) == 1
 
-    # The forward's particle table (_sorted_inputs) and its twin for the cotangent:
-    # a target tile of the last leaf reads up to Wpad rows past N, a source tile up
-    # to Bs; both stay inside the zero padding.
     pad = max(width_pad, bs)
     pm = jnp.concatenate([positions_sorted, masses_sorted[:, None]], axis=1)
     pm = jnp.pad(pm, ((0, pad), (0, 0)))
@@ -637,7 +682,13 @@ def nearfield_leafpair_csr_sorted_direct_reverse_pallas(
         neighbors = jnp.zeros((1,), idx)
     start_i = jnp.minimum(jnp.asarray(leaf_start, jnp.int32), n)
     count_i = jnp.asarray(leaf_count, jnp.int32)
-    softening = softening_params_from_sq(kernel_name, softening_sq, dtype)
+    if per_particle:
+        softening = per_particle_softening_params_from_sq(
+            kernel_name, softening_sq, combine=combine_rule, dtype=dtype
+        )
+        softening = jnp.pad(softening, ((0, pad), (0, 0)))
+    else:
+        softening = softening_params_from_sq(kernel_name, softening_sq, dtype)
     g_arr = jnp.asarray([G], dtype=dtype)
 
     if row_limit is None:
@@ -660,6 +711,7 @@ def nearfield_leafpair_csr_sorted_direct_reverse_pallas(
         num_stages=int(num_stages),
         interpret=interpret,
         softening_kernel=kernel_name,
+        softening_combine=combine_rule,
         name=f"near_rev_direct_t{bt}_s{bs}_w{leaf_width}_c{piece}",
     )
 
@@ -693,7 +745,7 @@ def nearfield_leafpair_csr_sorted_direct_reverse_pallas(
     mass_bar = g_scalar * lanes[3]
     # Euler on the mass-linear acceleration: G G_bar = sum_p m_p m_p_bar
     g_bar = jnp.sum(masses_sorted * lanes[3])
-    soft_bar = -g_scalar * jnp.sum(lanes[4])
+    soft_bar = -g_scalar * lanes[4] if per_particle else -g_scalar * jnp.sum(lanes[4])
     return pos_bar, mass_bar, soft_bar, g_bar
 
 
@@ -745,6 +797,7 @@ class _DirectStatic(NamedTuple):
     source_flags: Optional[str]
     softening_kernel: Optional[str]
     tile_skip: Optional[bool]
+    softening_combine: Optional[str] = None
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(9,))
@@ -847,6 +900,7 @@ def _direct_cvjp_bwd(static, residual, cotangent):
             chunk=static.chunk,
             row_limit=static.row_limit,
             softening_kernel=static.softening_kernel,
+            softening_combine=static.softening_combine,
             interpret=static.interpret,
         )
     )
@@ -890,6 +944,7 @@ def nearfield_leafpair_csr_sorted_direct_pallas_cvjp(
     source_flags: str | None = None,
     softening_kernel: Optional[str] = None,
     tile_skip: bool | None = None,
+    softening_combine: Optional[str] = None,
 ) -> tuple[Array, Array | None]:
     """Differentiable direct CSR near field: the production forward, its own reverse.
 
@@ -989,6 +1044,7 @@ def nearfield_leafpair_csr_sorted_direct_pallas_cvjp(
         source_flags=source_flags,
         softening_kernel=softening_kernel,
         tile_skip=tile_skip,
+        softening_combine=softening_combine,
     )
     out = _direct_cvjp(
         positions_sorted,
@@ -1045,6 +1101,7 @@ def _direct_forward(
         source_flags=static.source_flags,
         softening_kernel=static.softening_kernel,
         tile_skip=static.tile_skip,
+        softening_combine=static.softening_combine,
     )
     return (acc, fourth) if static.with_force_scale else acc
 
@@ -1120,6 +1177,8 @@ def _nearfield_direct_tan_kernel(
     live: tuple[bool, bool, bool, bool],
     direct: bool,
     wide_dtype: Any,
+    per_particle_softening: bool = False,
+    softening_combine: str = "max",
 ) -> None:
     """One target subtile of one row piece: its acceleration tangents of one group.
 
@@ -1228,16 +1287,27 @@ def _nearfield_direct_tan_kernel(
         lane = lax.broadcasted_iota(jnp.int32, (bt,), 0)
         lane_idx = off + lane
         tvalid = lane_idx < tcount
-        soft = softening_ref[0]
-        soft_params = (soft, softening_ref[1])
+        if per_particle_softening:
+            ts0 = softening_ref[rows, 0]
+            ts1 = softening_ref[rows, 1]
+            soft = None
+            soft_params = None
+        else:
+            ts0 = None
+            ts1 = None
+            soft = softening_ref[0]
+            soft_params = (soft, softening_ref[1])
         s_lane = lax.broadcasted_iota(jnp.int32, (bs,), 0)
-        # the targets' position tangents, once per program (rows past N clamped:
-        # those lanes are masked targets); a dead tangent is never read
         ttx: list = []
         if live_pos:
             trow = jnp.minimum(tstart + lane_idx, tpos_ref.shape[1] - 1)
             ttx = [tuple(tpos_ref[j, trow, a] for a in range(3)) for j in jl]
-        n_acc = n_lanes + (3 if live_g else 0) + (3 if live_soft else 0)
+        tts: list = []
+        if per_particle_softening and live_soft:
+            s_trow = jnp.minimum(tstart + lane_idx, tsoft_ref.shape[1] - 1)
+            tts = [tsoft_ref[j, s_trow] for j in jl]
+        shared_soft = live_soft and not per_particle_softening
+        n_acc = n_lanes + (3 if live_g else 0) + (3 if shared_soft else 0)
         wide = wide_dtype is not None
         if wide:
             acc0 = tuple(jnp.zeros((bt,), wide_dtype) for _ in range(n_acc))
@@ -1253,22 +1323,62 @@ def _nearfield_direct_tan_kernel(
                 sy = pm_ref[srows, 1][None, :]
                 sz = pm_ref[srows, 2][None, :]
                 sm = pm_ref[srows, 3][None, :]
-                # the tangents' source rows, clamped (past N: inactive pairs)
                 srow = sstart + j0 + s_lane
                 j = (j0 + s_lane)[None, :]
                 dx = tx[:, None] - sx
                 dy = ty[:, None] - sy
                 dz = tz[:, None] - sz
                 r_sq = dx * dx + dy * dy + dz * dz
-                # a pair at zero softened distance (the diagonal, coincident
-                # particles without softening) adds nothing, as in the reverse
-                active = tvalid[:, None] & (j < scount) & ((r_sq > 0.0) | (soft > 0.0))
+                if per_particle_softening:
+                    ss0 = softening_ref[srows, 0][None, :]
+                    ss1 = softening_ref[srows, 1][None, :]
+                    pair_soft_params = combine_pair_softening_params(
+                        ts0[:, None],
+                        ts1[:, None],
+                        ss0,
+                        ss1,
+                        softening_kernel,
+                        softening_combine,
+                    )
+                    pair_soft0 = pair_soft_params[0]
+                else:
+                    ss0 = None
+                    pair_soft_params = soft_params
+                    pair_soft0 = soft
+                active = (
+                    tvalid[:, None] & (j < scount) & ((r_sq > 0.0) | (pair_soft0 > 0.0))
+                )
                 if exclude_lane is not None:
                     active = active & (exclude_lane[:, None] != j)
                 g, _, dgr = masked_pair_factors(
-                    r_sq, active, soft_params, softening_kernel, derivative=want_dgr
+                    r_sq,
+                    active,
+                    pair_soft_params,
+                    softening_kernel,
+                    derivative=want_dgr,
                 )
                 mg = sm * g
+                dge = None
+                w_t = None
+                w_s = None
+                if live_soft:
+                    if softening_kernel == "plummer":
+                        assert dgr is not None
+                        dge = 0.5 * dgr
+                    else:
+                        dge = jnp.where(
+                            active,
+                            pair_softening_sq_derivative(
+                                jnp.where(active, r_sq, 1.0),
+                                pair_soft_params,
+                                softening_kernel,
+                            ),
+                            0.0,
+                        )
+                    if per_particle_softening:
+                        w_t, w_s = pair_softening_sq_weights(
+                            ts0[:, None], ss0, softening_combine
+                        )
                 terms = []
                 for jj, jt in enumerate(jl):
                     u = [jnp.zeros_like(dx)] * 3
@@ -1287,24 +1397,20 @@ def _nearfield_direct_tan_kernel(
                         mrow = jnp.minimum(srow, tmass_ref.shape[1] - 1)
                         tmg = tmass_ref[jt, mrow][None, :] * g
                         u = [u[0] + tmg * dx, u[1] + tmg * dy, u[2] + tmg * dz]
+                    if per_particle_softening and live_soft:
+                        assert dge is not None and w_t is not None and w_s is not None
+                        s_srow = jnp.minimum(srow, tsoft_ref.shape[1] - 1)
+                        deps_ij = (
+                            w_t * tts[jj][:, None]
+                            + w_s * tsoft_ref[jt, s_srow][None, :]
+                        )
+                        me = sm * dge * deps_ij
+                        u = [u[0] + me * dx, u[1] + me * dy, u[2] + me * dz]
                     terms.extend(u)
                 if live_g:
                     terms.extend([mg * dx, mg * dy, mg * dz])
-                if live_soft:
-                    if softening_kernel == "plummer":
-                        # d/d(eps^2) (r^2 + eps^2)^(-3/2) = (1/2) (1/r) dg/dr
-                        assert dgr is not None
-                        dge = 0.5 * dgr
-                    else:
-                        dge = jnp.where(
-                            active,
-                            pair_softening_sq_derivative(
-                                jnp.where(active, r_sq, 1.0),
-                                soft_params,
-                                softening_kernel,
-                            ),
-                            0.0,
-                        )
+                if shared_soft:
+                    assert dge is not None
                     me = sm * dge
                     terms.extend([me * dx, me * dy, me * dz])
                 return tuple(a + t for a, t in zip(inner, terms))
@@ -1352,13 +1458,14 @@ def _nearfield_direct_tan_kernel(
         g_value = g_ref[0].astype(sums[0].dtype)
         shared = sums[n_lanes:]
         s0 = shared[:3] if live_g else None
-        e0 = shared[-3:] if live_soft else None
+        e0 = shared[-3:] if shared_soft else None
+        has_per_tan = live_pos or live_mass or (per_particle_softening and live_soft)
         values = []
         for jj, jt in enumerate(jl):
             for a in range(3):
                 v = (
                     -g_value * sums[3 * jj + a]
-                    if (live_pos or live_mass)
+                    if has_per_tan
                     else jnp.zeros_like(sums[0])
                 )
                 if s0 is not None:
@@ -1412,6 +1519,7 @@ def _direct_tan_call(
     live: tuple[bool, bool, bool, bool],
     wide_dtype: Any,
     name: str,
+    softening_combine: str = "max",
 ) -> Any:
     """One launch of :func:`_nearfield_direct_tan_kernel` over ``chunk_leaf``.
 
@@ -1487,6 +1595,7 @@ def _direct_tan_call(
     assert pl is not None and plgpu is not None
     groups = tangent_groups(int(k_tangents), int(tpp))
     capacity = int(chunk_leaf.shape[0])
+    per_particle = int(jnp.ndim(softening)) == 2
 
     def _kernel(*refs):
         return _nearfield_direct_tan_kernel(
@@ -1499,6 +1608,8 @@ def _direct_tan_call(
             live=live,
             direct=direct,
             wide_dtype=wide_dtype,
+            per_particle_softening=per_particle,
+            softening_combine=softening_combine,
         )
 
     def _full(arr: Array) -> Any:
@@ -1551,7 +1662,11 @@ def _direct_tan_call(
             num_warps=int(num_warps), num_stages=int(num_stages)
         ),
         interpret=bool(interpret),
-        name=name + ("" if softening_kernel == "plummer" else "_" + softening_kernel),
+        name=(
+            name
+            + ("" if softening_kernel == "plummer" else "_" + softening_kernel)
+            + (f"_pps_{softening_combine}" if per_particle else "")
+        ),
         **extra,
     )(*operands)
 
@@ -1709,12 +1824,26 @@ def _near_tangent_impl(
             f"tangents must be ({k_tan}, {n}, 3) and ({k_tan}, {n}), got "
             f"{tuple(t_positions.shape)} and {tuple(t_masses.shape)}"
         )
-    tsoft = _scalar_tangent(t_softening_sq, k_tan, dtype)
+    per_particle = int(jnp.ndim(softening_sq)) == 1
+    if per_particle:
+        if bool(live[2]) and tuple(t_softening_sq.shape) != (k_tan, n):
+            raise ValueError(
+                f"per-particle softening tangent must be ({k_tan}, {n}), got "
+                f"{tuple(t_softening_sq.shape)}"
+            )
+        tsoft = (
+            jnp.asarray(t_softening_sq, dtype)
+            if bool(live[2])
+            else jnp.zeros((k_tan, max(n, 1)), dtype)
+        )
+    else:
+        tsoft = _scalar_tangent(t_softening_sq, k_tan, dtype)
     tg = _scalar_tangent(t_G, k_tan, dtype)
     live4 = tuple(bool(x) for x in live)
     if len(live4) != 4:
         raise ValueError(f"live must hold four flags, got {live}")
     kernel_name = resolve_softening_kernel(static.softening_kernel)
+    combine_rule = resolve_softening_combine(static.softening_combine)
     if num_leaves == 0 or leaf_width == 0 or n == 0 or not any(live4):
         return [jnp.zeros((k_tan, n, 3), dtype)]
     wide_dtype = _resolve_accum_dtype(_resolve_tangent_accum(accum), dtype)
@@ -1741,7 +1870,13 @@ def _near_tangent_impl(
         neighbors = jnp.zeros((1,), idx)
     start_i = jnp.minimum(jnp.asarray(leaf_start, jnp.int32), n)
     count_i = jnp.asarray(leaf_count, jnp.int32)
-    softening = softening_params_from_sq(kernel_name, softening_sq, dtype)
+    if per_particle:
+        softening = per_particle_softening_params_from_sq(
+            kernel_name, softening_sq, combine=combine_rule, dtype=dtype
+        )
+        softening = jnp.pad(softening, ((0, pad), (0, 0)))
+    else:
+        softening = softening_params_from_sq(kernel_name, softening_sq, dtype)
     g_arr = jnp.asarray([G], dtype=dtype)
     row_limit = static.row_limit
     if row_limit is None:
@@ -1771,6 +1906,7 @@ def _near_tangent_impl(
         num_stages=int(static.num_stages),
         interpret=bool(static.interpret),
         softening_kernel=kernel_name,
+        softening_combine=combine_rule,
         k_tangents=k_tan,
         tpp=tpp,
         live=live4,

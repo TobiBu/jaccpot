@@ -40,7 +40,11 @@ from .runtime.fmm import FMMPreparedState
 from .runtime.fmm_constants import _LARGE_N_GPU_UPWARD_LEAF_BATCH_SIZE
 from .runtime.fused_topology import ForceParams, _is_static
 from .runtime.strict_carry import StrictParticleCarry
-from .softening import resolve_softening_kernel
+from .softening import (
+    is_per_particle_softening,
+    resolve_softening_combine,
+    resolve_softening_kernel,
+)
 
 
 def _default_advanced_for_preset(preset: FMMPreset) -> FMMAdvancedConfig:
@@ -351,11 +355,16 @@ def _pop_legacy_common_overrides(
     basis: Union[Basis, BasisInterface, str],
     theta: float,
     G: float,
-    softening: float,
+    softening: Union[float, Array],
     working_dtype: Optional[DTypeLike],
     legacy_kwargs: dict[str, Any],
 ) -> tuple[
-    Union[Basis, BasisInterface, str], float, float, float, Optional[DTypeLike], bool
+    Union[Basis, BasisInterface, str],
+    float,
+    float,
+    Union[float, Array],
+    Optional[DTypeLike],
+    bool,
 ]:
     """Consume legacy constructor kwargs and map them to modern arguments.
 
@@ -398,7 +407,11 @@ def _pop_legacy_common_overrides(
         used = True
     legacy_softening = legacy_kwargs.pop("softening", None)
     if legacy_softening is not None:
-        softening = float(legacy_softening)
+        softening = (
+            legacy_softening
+            if is_per_particle_softening(legacy_softening)
+            else float(legacy_softening)
+        )
         used = True
     legacy_g = legacy_kwargs.pop("G", None)
     if legacy_g is not None:
@@ -760,8 +773,9 @@ class FastMultipoleMethod:
         mac_theta_max: float = 1.0,
         theta: Optional[float] = None,
         G: float = 1.0,
-        softening: float = 1e-3,
+        softening: Union[float, Array] = 1e-3,
         softening_kernel: Optional[str] = None,
+        softening_combine: Optional[str] = None,
         precision: Optional[Literal["fp32", "fp64"]] = None,
         working_dtype: Optional[DTypeLike] = None,
         advanced: Optional[FMMAdvancedConfig] = None,
@@ -839,8 +853,11 @@ class FastMultipoleMethod:
             preset=runtime_overrides.expanse_preset,
             theta=float(theta),
             G=float(G),
-            softening=float(softening),
+            softening=(
+                softening if is_per_particle_softening(softening) else float(softening)
+            ),
             softening_kernel=resolve_softening_kernel(softening_kernel),
+            softening_combine=resolve_softening_combine(softening_combine),
             working_dtype=working_dtype,
             expansion_basis=runtime_basis,
             basis_impl=basis_resolution.basis_impl,
@@ -1018,6 +1035,7 @@ class FastMultipoleMethod:
         theta: Optional[float] = ...,
         reuse_prepared_state: bool = ...,
         max_acc_derivative_order: Literal[0] = ...,
+        softening: Optional[Union[float, Array]] = ...,
     ) -> Array: ...
 
     @overload
@@ -1034,6 +1052,7 @@ class FastMultipoleMethod:
         theta: Optional[float] = ...,
         reuse_prepared_state: bool = ...,
         max_acc_derivative_order: Literal[0] = ...,
+        softening: Optional[Union[float, Array]] = ...,
     ) -> Tuple[Array, Array]: ...
 
     @overload
@@ -1050,6 +1069,7 @@ class FastMultipoleMethod:
         theta: Optional[float] = ...,
         reuse_prepared_state: bool = ...,
         max_acc_derivative_order: int = ...,
+        softening: Optional[Union[float, Array]] = ...,
     ) -> Union[
         Array,
         Tuple[Array, Array],
@@ -1070,6 +1090,7 @@ class FastMultipoleMethod:
         theta: Optional[float] = None,
         reuse_prepared_state: bool = False,
         max_acc_derivative_order: int = 0,
+        softening: Optional[Union[float, Array]] = None,
     ) -> Union[
         Array,
         Tuple[Array, Array],
@@ -1152,6 +1173,7 @@ class FastMultipoleMethod:
             jit_tree=self.advanced.runtime.jit_tree,
             jit_traversal=self.advanced.runtime.jit_traversal,
             max_acc_derivative_order=max_acc_derivative_order,
+            softening=softening,
         )
 
     def prepare_state(
@@ -1167,6 +1189,7 @@ class FastMultipoleMethod:
         force_scale_nodes: Optional[Array] = None,
         runtime_overrides_override: Optional[Any] = None,
         fused_device_mode: bool = False,
+        softening: Optional[Union[float, Array]] = None,
     ) -> Union[FMMPreparedState, LargeNPreparedState]:
         """Prepare and cache tree/interactions for repeated evaluations.
 
@@ -1225,6 +1248,7 @@ class FastMultipoleMethod:
             force_scale_nodes=force_scale_nodes,
             runtime_overrides_override=runtime_overrides_override,
             fused_device_mode=bool(fused_device_mode),
+            softening=softening,
         )
 
     def compute_accelerations_and_jerk(
@@ -1557,6 +1581,7 @@ class FastMultipoleMethod:
         grad_plan: Optional[Any] = None,
         grad_config: Optional[GradConfig] = None,
         force_params: Optional[ForceParams] = None,
+        softening: Optional[Union[float, Array]] = None,
     ) -> Array:
         """Exact fixed-topology gradients of the FMM force w.r.t. positions/masses.
 
@@ -1624,6 +1649,7 @@ class FastMultipoleMethod:
             grad_plan=grad_plan,
             grad_config=grad_config,
             force_params=force_params,
+            softening=softening,
         )
 
     def differentiable_step_fn(

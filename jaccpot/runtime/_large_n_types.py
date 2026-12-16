@@ -693,6 +693,7 @@ class LargeNPreparedState:
     radix_overflow_payload: Optional[RadixFastNearfieldPayload] = None
     compact_far_pairs: Optional[CompactTaggedFarPairs] = None
     force_scale_far_sorted: Optional[Array] = None
+    softening_sorted: Optional[Array] = None
 
     @property
     def positions_sorted(self: "LargeNPreparedState") -> Array:
@@ -759,6 +760,7 @@ class LargeNPreparedState:
             self.compact_far_pairs,
             self.force_scale_nodes,
             self.force_scale_far_sorted,
+            self.softening_sorted,
         )
         aux = (
             int(self.nearfield_target_block_size),
@@ -958,6 +960,7 @@ class LargeNPreparedState:
             *remaining_children,
         ) = children
         force_scale_far_sorted = None
+        softening_sorted = None
         if len(remaining_children) == 1:
             radix_overflow_payload = None
             compact_far_pairs = None
@@ -969,12 +972,20 @@ class LargeNPreparedState:
             radix_overflow_payload, compact_far_pairs, force_scale_nodes = (
                 remaining_children
             )
+        elif len(remaining_children) == 4:
+            (
+                radix_overflow_payload,
+                compact_far_pairs,
+                force_scale_nodes,
+                force_scale_far_sorted,
+            ) = remaining_children
         else:
             (
                 radix_overflow_payload,
                 compact_far_pairs,
                 force_scale_nodes,
                 force_scale_far_sorted,
+                softening_sorted,
             ) = remaining_children
         if local_order is None:
             local_order = int(getattr(local_data, "order", 0))
@@ -1011,6 +1022,7 @@ class LargeNPreparedState:
             retry_events=retry_events,
             force_scale_nodes=force_scale_nodes,
             force_scale_far_sorted=force_scale_far_sorted,
+            softening_sorted=softening_sorted,
             execution_backend=str(execution_backend),
             expansion_basis=str(expansion_basis),
             nearfield_mode=str(nearfield_mode),

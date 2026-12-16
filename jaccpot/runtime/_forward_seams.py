@@ -729,7 +729,13 @@ def _near_direct_twin(
     Array
         The seam's primal output.
     """
-    from jaccpot.softening import masked_pair_factors, softening_params_from_sq
+    from jaccpot.softening import (
+        combine_pair_softening_params,
+        masked_pair_factors,
+        per_particle_softening_params_from_sq,
+        resolve_softening_combine,
+        softening_params_from_sq,
+    )
 
     pos = jnp.asarray(positions_sorted)
     mass = jnp.asarray(masses_sorted)
@@ -757,9 +763,20 @@ def _near_direct_twin(
     is_self = jnp.concatenate(
         [jnp.ones((num_leaves,), bool), jnp.zeros(nbr.shape, bool)]
     )
-    params = softening_params_from_sq(
-        static.softening_kernel, jnp.asarray(softening_sq, dtype), dtype
-    )
+    soft_sq_arr = jnp.asarray(softening_sq, dtype)
+    per_particle = soft_sq_arr.ndim == 1
+    if per_particle:
+        combine_rule = resolve_softening_combine(
+            getattr(static, "softening_combine", None)
+        )
+        p0_all, p1_all = per_particle_softening_params_from_sq(
+            static.softening_kernel, soft_sq_arr, dtype
+        )
+        params = None
+    else:
+        combine_rule = None
+        p0_all = p1_all = None
+        params = softening_params_from_sq(static.softening_kernel, soft_sq_arr, dtype)
     g_const = jnp.asarray(G, dtype)
     slots = jnp.arange(w)
 
@@ -769,14 +786,31 @@ def _near_direct_twin(
         si = start[s_leaf] + slots
         t_ok = e_live & (slots < count[t_leaf])
         s_ok = slots < count[s_leaf]
-        xi = pos[jnp.clip(ti, 0, n - 1)]
-        xj = pos[jnp.clip(si, 0, n - 1)]
-        mj = mass[jnp.clip(si, 0, n - 1)]
+        ti_safe = jnp.clip(ti, 0, n - 1)
+        si_safe = jnp.clip(si, 0, n - 1)
+        xi = pos[ti_safe]
+        xj = pos[si_safe]
+        mj = mass[si_safe]
         d = xi[:, None, :] - xj[None, :, :]
         r2 = jnp.sum(d * d, axis=-1)
         active = t_ok[:, None] & s_ok[None, :]
         active = active & ~(e_self & (slots[:, None] == slots[None, :]))
-        g, _, _ = masked_pair_factors(r2, active, params, static.softening_kernel)
+        if per_particle:
+            assert p0_all is not None and p1_all is not None
+            pair_params = combine_pair_softening_params(
+                static.softening_kernel,
+                p0_all[ti_safe][:, None],
+                p1_all[ti_safe][:, None],
+                p0_all[si_safe][None, :],
+                p1_all[si_safe][None, :],
+                combine=combine_rule,
+            )
+            g, _, _ = masked_pair_factors(
+                r2, active, pair_params, static.softening_kernel
+            )
+        else:
+            assert params is not None
+            g, _, _ = masked_pair_factors(r2, active, params, static.softening_kernel)
         scale = -g_const * g * mj[None, :]
         return jnp.sum(scale[..., None] * d, axis=1)
 
@@ -1585,6 +1619,7 @@ def nearfield_leafpair_csr_sorted_direct_forward(
     source_tile: int | None = None,
     source_flags: str | None = None,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     tile_skip: bool | None = None,
 ) -> tuple[Array, Array | None]:
     """Forward-mode ``nearfield_leafpair_csr_sorted_direct_pallas_cvjp``.
@@ -1673,6 +1708,7 @@ def nearfield_leafpair_csr_sorted_direct_forward(
         source_tile=source_tile,
         source_flags=source_flags,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
         tile_skip=tile_skip,
     )
     out: Any = _direct_cjvp(

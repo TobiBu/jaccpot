@@ -65,8 +65,12 @@ from jaccpot.pallas.nearfield_fused_leaf import (
     _resolve_subtile,
 )
 from jaccpot.softening import (
+    combine_pair_softening_params,
     masked_pair_factors,
     pair_softening_sq_derivative,
+    pair_softening_sq_weights,
+    per_particle_softening_params_from_sq,
+    resolve_softening_combine,
     resolve_softening_kernel,
     softening_params_from_sq,
     support_factor,
@@ -506,6 +510,8 @@ def _nearfield_leafpair_csr_kernel(
     softening_kernel: str = "plummer",
     fourth: str = "potential",
     fast_reciprocal: bool = False,
+    per_particle_softening: bool = False,
+    softening_combine: str = "max",
 ) -> None:
     """One CSR row chunk against one target subtile of its leaf.
 
@@ -592,8 +598,16 @@ def _nearfield_leafpair_csr_kernel(
         ty = table_pos_ref[tl_safe, lanes, 1]
         tz = table_pos_ref[tl_safe, lanes, 2]
         tvalid = table_mask_ref[tl_safe, lanes]
-        soft = softening_ref[0]
-        soft_params = (soft, softening_ref[1])
+        if per_particle_softening:
+            ts0 = softening_ref[tl_safe, lanes, 0]
+            ts1 = softening_ref[tl_safe, lanes, 1]
+            soft = None
+            soft_params = None
+        else:
+            ts0 = None
+            ts1 = None
+            soft = softening_ref[0]
+            soft_params = (soft, softening_ref[1])
         g_value = g_ref[0]
 
         zero = jnp.zeros_like(tx)
@@ -623,8 +637,18 @@ def _nearfield_leafpair_csr_kernel(
                 active = tvalid & lane_valid
                 if exclude_lane is not None:
                     active = active & (exclude_lane != j)
+                if per_particle_softening:
+                    ss0 = softening_ref[sid, j, 0]
+                    ss1 = softening_ref[sid, j, 1]
+                    pair_soft_params = combine_pair_softening_params(
+                        ts0, ts1, ss0, ss1, softening_kernel, softening_combine
+                    )
+                    pair_soft0 = pair_soft_params[0]
+                else:
+                    pair_soft_params = soft_params
+                    pair_soft0 = soft
                 inv_dist3, inv_r, _ = masked_pair_factors(
-                    r2, active, soft_params, softening_kernel, potential=True
+                    r2, active, pair_soft_params, softening_kernel, potential=True
                 )
                 scale = -g_value * inv_dist3 * sm
                 acc_x = acc_x + scale * dx
@@ -633,7 +657,7 @@ def _nearfield_leafpair_csr_kernel(
                 if fourth == "force_scale":
                     acc_p = acc_p + g_value * _force_scale_term(
                         r2,
-                        soft,
+                        pair_soft0,
                         active,
                         sm,
                         softening_kernel,
@@ -702,6 +726,7 @@ def nearfield_leafpair_csr_pallas(
     softening_kernel: Optional[str] = None,
     with_force_scale: bool = False,
     ordered_rows: bool = False,
+    softening_combine: Optional[str] = None,
 ) -> Array:
     """Leaf-pair near field from a neighbour CSR, one Pallas program per row chunk.
 
@@ -804,7 +829,19 @@ def nearfield_leafpair_csr_pallas(
     idx = chunks.leaf.dtype
     neighbors = jnp.asarray(neighbors, dtype=idx)
     softening_kernel = resolve_softening_kernel(softening_kernel)
-    softening_sq_arr = softening_params_from_sq(softening_kernel, softening_sq, dtype)
+    combine_rule = resolve_softening_combine(softening_combine)
+    per_particle = int(jnp.ndim(softening_sq)) == 2
+    if per_particle:
+        _require_shape(
+            "softening_sq", jnp.asarray(softening_sq), (num_leaves, leaf_width)
+        )
+        softening_sq_arr = per_particle_softening_params_from_sq(
+            softening_kernel, softening_sq, combine=combine_rule, dtype=dtype
+        )
+    else:
+        softening_sq_arr = softening_params_from_sq(
+            softening_kernel, softening_sq, dtype
+        )
     g_arr = jnp.asarray([G], dtype=dtype)
 
     pos_padded = jnp.pad(leaf_positions, ((0, 0), (0, 0), (0, _POS_WIDTH - 3)))
@@ -818,6 +855,8 @@ def nearfield_leafpair_csr_pallas(
         pos_padded = jnp.pad(pos_padded, ((0, 0), (0, pad_t), (0, 0)))
         leaf_masses = jnp.pad(leaf_masses, ((0, 0), (0, pad_t)))
         leaf_mask = jnp.pad(leaf_mask, ((0, 0), (0, pad_t)))
+        if per_particle:
+            softening_sq_arr = jnp.pad(softening_sq_arr, ((0, 0), (0, pad_t), (0, 0)))
     if num_warps is None:
         num_warps = max(1, bt // 32)
     accum_dtype = _resolve_accum_dtype(accum, dtype)
@@ -843,6 +882,8 @@ def nearfield_leafpair_csr_pallas(
             out_dtype=partial_dtype,
             include_self=include_self,
             softening_kernel=softening_kernel,
+            per_particle_softening=per_particle,
+            softening_combine=combine_rule,
             **fourth_lane,
         )
 
@@ -855,6 +896,11 @@ def nearfield_leafpair_csr_pallas(
     leaf_count = jnp.max(
         jnp.where(leaf_mask, slot_no, jnp.zeros_like(slot_no)), axis=1
     ).astype(jnp.int32)
+    soft_spec = (
+        _full(softening_sq_arr)
+        if per_particle
+        else pl.BlockSpec((2,), lambda c, sub: (0,))
+    )
     kernel = pl.pallas_call(
         _kernel,
         out_shape=jax.ShapeDtypeStruct(
@@ -870,7 +916,7 @@ def nearfield_leafpair_csr_pallas(
             _full(chunks.start),
             _full(chunks.count),
             _full(chunks.is_first),
-            pl.BlockSpec((2,), lambda c, sub: (0,)),
+            soft_spec,
             pl.BlockSpec((1,), lambda c, sub: (0,)),
         ],
         out_specs=pl.BlockSpec((1, bt, _OUT_WIDTH), lambda c, sub: (c, sub, 0)),
@@ -884,6 +930,7 @@ def nearfield_leafpair_csr_pallas(
             f"{'_self' if include_self else ''}"
             f"{'' if softening_kernel == 'plummer' else '_' + softening_kernel}"
             f"{'_fb' if with_force_scale else ''}"
+            f"{f'_pps_{combine_rule}' if per_particle else ''}"
         ),
     )
     partials = kernel(
@@ -1030,6 +1077,8 @@ def _nearfield_leafpair_csr_sorted_kernel(
     fourth: str = "potential",
     tile_skip: bool = False,
     fast_reciprocal: bool = False,
+    per_particle_softening: bool = False,
+    softening_combine: str = "max",
 ) -> None:
     """:func:`_nearfield_leafpair_csr_kernel` reading the SORTED particle array.
 
@@ -1154,8 +1203,16 @@ def _nearfield_leafpair_csr_sorted_kernel(
         lane = lax.broadcasted_iota(jnp.int32, (bt,), 0)
         lane_idx = off + lane
         tvalid = lane_idx < tcount
-        soft = softening_ref[0]
-        soft_params = (soft, softening_ref[1])
+        if per_particle_softening:
+            ts0 = softening_ref[rows, 0]
+            ts1 = softening_ref[rows, 1]
+            soft = None
+            soft_params = None
+        else:
+            ts0 = None
+            ts1 = None
+            soft = softening_ref[0]
+            soft_params = (soft, softening_ref[1])
         g_value = g_ref[0]
 
         zero = jnp.zeros_like(tx)
@@ -1178,8 +1235,18 @@ def _nearfield_leafpair_csr_sorted_kernel(
                 active = tvalid
                 if exclude_lane is not None:
                     active = active & (exclude_lane != j)
+                if per_particle_softening:
+                    ss0 = softening_ref[row, 0]
+                    ss1 = softening_ref[row, 1]
+                    pair_soft_params = combine_pair_softening_params(
+                        ts0, ts1, ss0, ss1, softening_kernel, softening_combine
+                    )
+                    pair_soft0 = pair_soft_params[0]
+                else:
+                    pair_soft_params = soft_params
+                    pair_soft0 = soft
                 inv_dist3, inv_r, _ = masked_pair_factors(
-                    r2, active, soft_params, softening_kernel, potential=True
+                    r2, active, pair_soft_params, softening_kernel, potential=True
                 )
                 scale = -g_value * inv_dist3 * sm
                 new = (
@@ -1194,7 +1261,7 @@ def _nearfield_leafpair_csr_sorted_kernel(
                             + g_value
                             * _force_scale_term(
                                 r2,
-                                soft,
+                                pair_soft0,
                                 active,
                                 sm,
                                 softening_kernel,
@@ -1225,10 +1292,6 @@ def _nearfield_leafpair_csr_sorted_kernel(
             def _leaf_pass(  # noqa: F811
                 sid, acc, exclude_lane=None, rng=None, beyond=None
             ):
-                # Bs sources per iteration, read as vectors. A tile may run past
-                # the range (into the next leaf's particles or the table's zero
-                # padding, never past it: the table holds Wpad >= Bs extra rows);
-                # those sources are masked like the targets past the count.
                 if rng is None:
                     sstart = leaf_start_ref[sid]
                     scount = leaf_count_ref[sid]
@@ -1247,11 +1310,46 @@ def _nearfield_leafpair_csr_sorted_kernel(
                     dy = ty[:, None] - sy[None, :]
                     dz = tz[:, None] - sz[None, :]
                     r_sq = dx * dx + dy * dy + dz * dz
-                    dist_sq = r_sq + soft
-                    if softening_kernel != "plummer":
-                        # a compact kernel is finite at r = 0 (the diagonal adds
-                        # dx = dy = dz = 0), so only the range and the target lanes
-                        # are masked; its potential's diagonal is excluded below
+                    if per_particle_softening:
+                        ss0 = softening_ref[srows, 0]
+                        ss1 = softening_ref[srows, 1]
+                        pair_soft_params = combine_pair_softening_params(
+                            ts0[:, None],
+                            ts1[:, None],
+                            ss0[None, :],
+                            ss1[None, :],
+                            softening_kernel,
+                            softening_combine,
+                        )
+                        j2 = j[None, :]
+                        active = tvalid[:, None] & (j2 < scount)
+                        if exclude_lane is not None:
+                            active = active & (exclude_lane[:, None] != j2)
+                        want_psi = num_out == 4 and fourth == "potential"
+                        g_k, psi_k, _ = masked_pair_factors(
+                            r_sq,
+                            active,
+                            pair_soft_params,
+                            softening_kernel,
+                            potential=want_psi,
+                        )
+                        gm = -g_value * sm[None, :]
+                        scale = g_k * gm
+                        terms = (scale * dx, scale * dy, scale * dz)
+                        if num_out == 4 and fourth == "force_scale":
+                            fb = g_value * _force_scale_term(
+                                r_sq,
+                                pair_soft_params[0],
+                                active,
+                                sm[None, :],
+                                softening_kernel,
+                                fast_reciprocal=fast_reciprocal,
+                            )
+                            terms = terms + (fb,)
+                        elif num_out == 4:
+                            terms = terms + (psi_k * gm,)
+                    elif softening_kernel != "plummer":
+                        dist_sq = r_sq + soft
                         j2 = j[None, :]
                         active = tvalid[:, None] & (j2 < scount)
                         want_psi = num_out == 4 and fourth == "potential"
@@ -1272,9 +1370,6 @@ def _nearfield_leafpair_csr_sorted_kernel(
                         if beyond is None:
                             g_k, psi_k = _factors(masked_pair_factors)(r_sq)
                         else:
-                            # the range's leaves all beyond the support of the
-                            # target leaf (_beyond_support): the Newtonian factors,
-                            # the same bits; a uniform branch, decided per range
                             g_k, psi_k = lax.cond(
                                 beyond,
                                 _factors(_ferrers3_newton_factors),
@@ -1303,11 +1398,7 @@ def _nearfield_leafpair_csr_sorted_kernel(
                                 pot = jnp.where(exclude_lane[:, None] == j2, 0.0, pot)
                             terms = terms + (pot,)
                     elif lean:
-                        # a source past the range weighs nothing (its -G m is masked
-                        # once per tile, not per pair); a pair at distance zero (the
-                        # diagonal) adds dx = dy = dz = 0 to the acceleration and
-                        # gets 1/r = 1 (an unmasked 1/eps^3 could overflow); dead
-                        # target lanes are not stored
+                        dist_sq = r_sq + soft
                         gm = jnp.where(j < scount, -g_value * sm, 0.0)
                         safe_dist_sq = jnp.where(r_sq > 0.0, dist_sq, 1.0)
                         inv_r = lax.rsqrt(safe_dist_sq)
@@ -1319,13 +1410,11 @@ def _nearfield_leafpair_csr_sorted_kernel(
                                 same = exclude_lane[:, None] == j[None, :]
                                 inv_r_m = jnp.where(same, 0.0, inv_r_m)
                             if fourth == "force_scale":
-                                # G m / (r^2 + eps^2) = -(1/r) (-G m / r); the
-                                # diagonal is excluded above, a coincident pair
-                                # (1/r = 1 here) only lowers the scale
                                 terms = terms + (-(inv_r * inv_r_m),)
                             else:
                                 terms = terms + (inv_r_m,)
                     else:
+                        dist_sq = r_sq + soft
                         j2 = j[None, :]
                         active = tvalid[:, None] & (j2 < scount)
                         if exclude_lane is not None:
@@ -1458,6 +1547,7 @@ def _sorted_pallas_call(
     fourth: str = "potential",
     tile_skip: bool = False,
     boxes: Optional[Array] = None,
+    softening_combine: str = "max",
 ) -> Any:
     """One launch of :func:`_nearfield_leafpair_csr_sorted_kernel` over ``chunk_leaf``.
 
@@ -1530,6 +1620,7 @@ def _sorted_pallas_call(
         arrays of ``num_rows``, zero where no live target lane landed.
     """
     capacity = int(chunk_leaf.shape[0])
+    per_particle = int(jnp.ndim(softening_sq)) == 2
 
     def _kernel(*refs):
         return _nearfield_leafpair_csr_sorted_kernel(
@@ -1543,10 +1634,12 @@ def _sorted_pallas_call(
             source_flags=source_flags,
             softening_kernel=softening_kernel,
             fourth=fourth,
-            tile_skip=tile_skip,
+            tile_skip=tile_skip and not per_particle,
             # the Triton kernel's division bits without its range tests; interpret
             # mode (CPU semantics) and float64 keep the division
             fast_reciprocal=(not interpret) and jnp.dtype(pm.dtype) == jnp.float32,
+            per_particle_softening=per_particle,
+            softening_combine=softening_combine,
         )
 
     def _full(arr: Array) -> pl.BlockSpec:
@@ -1566,7 +1659,11 @@ def _sorted_pallas_call(
         g,
     ]
     in_specs = [_full(o) for o in operands[:8]] + [
-        pl.BlockSpec((2,), lambda c, sub: (0,)),
+        (
+            _full(softening_sq)
+            if per_particle
+            else pl.BlockSpec((2,), lambda c, sub: (0,))
+        ),
         pl.BlockSpec((1,), lambda c, sub: (0,)),
     ]
     if boxes is not None:
@@ -1598,7 +1695,11 @@ def _sorted_pallas_call(
             num_warps=int(num_warps), num_stages=int(num_stages)
         ),
         interpret=bool(interpret),
-        name=name + ("" if softening_kernel == "plummer" else "_" + softening_kernel),
+        name=(
+            name
+            + ("" if softening_kernel == "plummer" else "_" + softening_kernel)
+            + (f"_pps_{softening_combine}" if per_particle else "")
+        ),
         **extra,
     )(*operands)
 
@@ -1615,6 +1716,7 @@ def _sorted_inputs(
     G: Array,
     source_tile: int = 0,
     softening_kernel: str = "plummer",
+    softening_combine: Optional[str] = None,
 ) -> tuple[Any, ...]:
     """The shared ``(N + Wpad, 4)`` particle table and the launch geometry.
 
@@ -1657,17 +1759,25 @@ def _sorted_inputs(
     n = int(positions_sorted.shape[0])
     bt = _resolve_subtile(target_subtile, leaf_width)
     width_pad = ((leaf_width + bt - 1) // bt) * bt
+    pad_rows = max(width_pad, int(source_tile))
     pm = jnp.concatenate(
         [positions_sorted, jnp.asarray(masses_sorted, dtype=dtype)[:, None]], axis=1
     )
-    pm = jnp.pad(pm, ((0, max(width_pad, int(source_tile))), (0, 0)))
+    pm = jnp.pad(pm, ((0, pad_rows), (0, 0)))
     if num_warps is None:
         num_warps = max(1, bt // 32)
+    if int(jnp.ndim(softening_sq)) == 1:
+        soft_arr = per_particle_softening_params_from_sq(
+            softening_kernel, softening_sq, combine=softening_combine, dtype=dtype
+        )
+        soft_arr = jnp.pad(soft_arr, ((0, pad_rows), (0, 0)))
+    else:
+        soft_arr = softening_params_from_sq(softening_kernel, softening_sq, dtype)
     return (
         pm,
         jnp.minimum(jnp.asarray(leaf_start, jnp.int32), n),
         jnp.asarray(leaf_count, jnp.int32),
-        softening_params_from_sq(softening_kernel, softening_sq, dtype),
+        soft_arr,
         jnp.asarray([G], dtype=dtype),
         bt,
         width_pad,
@@ -1802,6 +1912,7 @@ def nearfield_leafpair_csr_sorted_direct_pallas(
     tile_skip: bool | None = None,
     include_self: bool = True,
     num_target_leaves: int | None = None,
+    softening_combine: Optional[str] = None,
 ) -> tuple[Array, Array | None]:
     """The CSR near field straight into particle order: no per-leaf partials.
 
@@ -1975,6 +2086,9 @@ def nearfield_leafpair_csr_sorted_direct_pallas(
         tile_skip = not interpret and env_flag(
             "JACCPOT_NEARFIELD_TILE_SKIP", DIRECT_TILE_SKIP
         )
+    kernel_name = resolve_softening_kernel(softening_kernel)
+    combine_rule = resolve_softening_combine(softening_combine)
+    per_particle = int(jnp.ndim(softening_sq)) == 1
     pm, start_i, count_i, soft, g, bt, width_pad, num_warps = _sorted_inputs(
         positions_sorted,
         masses_sorted,
@@ -1986,10 +2100,12 @@ def nearfield_leafpair_csr_sorted_direct_pallas(
         softening_sq,
         G,
         source_tile=source_tile,
-        softening_kernel=resolve_softening_kernel(softening_kernel),
+        softening_kernel=kernel_name,
+        softening_combine=combine_rule,
     )
-    kernel_name = resolve_softening_kernel(softening_kernel)
-    tile_skip = bool(tile_skip and source_tile and kernel_name == "ferrers3")
+    tile_skip = bool(
+        tile_skip and source_tile and kernel_name == "ferrers3" and not per_particle
+    )
     common = dict(
         bt=bt,
         n_sub=width_pad // bt,
@@ -2001,6 +2117,7 @@ def nearfield_leafpair_csr_sorted_direct_pallas(
         source_tile=source_tile,
         source_flags=source_flags,
         softening_kernel=kernel_name,
+        softening_combine=combine_rule,
         fourth="force_scale" if with_force_scale else "potential",
         tile_skip=tile_skip,
         boxes=(
@@ -2215,6 +2332,8 @@ def _nearfield_leafpair_csr_rev_kernel(
     out_dtype: Any,
     include_self: bool,
     softening_kernel: str = "plummer",
+    per_particle_softening: bool = False,
+    softening_combine: str = "max",
 ) -> None:
     """One CSR row chunk against one target subtile: the six cotangent lanes.
 
@@ -2291,8 +2410,16 @@ def _nearfield_leafpair_csr_rev_kernel(
         cx = table_cot_ref[tl_safe, lanes, 0]
         cy = table_cot_ref[tl_safe, lanes, 1]
         cz = table_cot_ref[tl_safe, lanes, 2]
-        soft = softening_ref[0]
-        soft_params = (soft, softening_ref[1])
+        if per_particle_softening:
+            ts0 = softening_ref[tl_safe, lanes, 0]
+            ts1 = softening_ref[tl_safe, lanes, 1]
+            soft = None
+            soft_params = None
+        else:
+            ts0 = None
+            ts1 = None
+            soft = softening_ref[0]
+            soft_params = (soft, softening_ref[1])
         g_value = g_ref[0]
 
         zero = jnp.zeros_like(tx)
@@ -2323,7 +2450,30 @@ def _nearfield_leafpair_csr_rev_kernel(
                     active = active & (exclude_lane != j)
                 cd = cx * dx + cy * dy + cz * dz
                 qd = qx * dx + qy * dy + qz * dz
-                if softening_kernel == "plummer":
+                if per_particle_softening:
+                    ss0 = softening_ref[sid, j, 0]
+                    ss1 = softening_ref[sid, j, 1]
+                    pair_soft_params = combine_pair_softening_params(
+                        ts0, ts1, ss0, ss1, softening_kernel, softening_combine
+                    )
+                    r2 = dx * dx + dy * dy + dz * dz
+                    inv3, _, dgr = masked_pair_factors(
+                        r2, active, pair_soft_params, softening_kernel, derivative=True
+                    )
+                    dgde = jnp.where(
+                        active,
+                        pair_softening_sq_derivative(
+                            jnp.where(active, r2, 1.0),
+                            pair_soft_params,
+                            softening_kernel,
+                        ),
+                        0.0,
+                    )
+                    w_t, _ = pair_softening_sq_weights(ts0, ss0, softening_combine)
+                    diff_cd = sm * cd - tm * qd
+                    b_d = -g_value * dgr * diff_cd
+                    s_d = -g_value * diff_cd * dgde * w_t
+                elif softening_kernel == "plummer":
                     dist_sq = dx * dx + dy * dy + dz * dz + soft
                     safe_dist_sq = jnp.where(active, dist_sq, 1.0)
                     inv_r = lax.rsqrt(safe_dist_sq)
@@ -2409,6 +2559,7 @@ def nearfield_leafpair_csr_reverse_pallas(
     accum: str = "input",
     include_self: bool = True,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
 ) -> tuple[Array, Array, Array, Array]:
     """Adjoint of :func:`nearfield_leafpair_csr_pallas` for the acceleration lanes.
 
@@ -2474,17 +2625,29 @@ def nearfield_leafpair_csr_reverse_pallas(
     _require_shape("leaf_mask", leaf_mask, (num_leaves, leaf_width))
     _require_shape("cotangent", cot, (num_leaves, leaf_width, 3))
     capacity = int(chunks.leaf.shape[0])
+    per_particle = int(jnp.ndim(softening_sq)) == 2
     if num_leaves == 0 or leaf_width == 0:
         return (
             jnp.zeros_like(leaf_positions),
             jnp.zeros_like(leaf_masses),
-            jnp.zeros((), dtype),
+            jnp.zeros_like(leaf_masses) if per_particle else jnp.zeros((), dtype),
             jnp.zeros((), dtype),
         )
     idx = chunks.leaf.dtype
     neighbors = jnp.asarray(neighbors, dtype=idx)
     softening_kernel = resolve_softening_kernel(softening_kernel)
-    softening_sq_arr = softening_params_from_sq(softening_kernel, softening_sq, dtype)
+    combine_rule = resolve_softening_combine(softening_combine)
+    if per_particle:
+        _require_shape(
+            "softening_sq", jnp.asarray(softening_sq), (num_leaves, leaf_width)
+        )
+        softening_sq_arr = per_particle_softening_params_from_sq(
+            softening_kernel, softening_sq, combine=combine_rule, dtype=dtype
+        )
+    else:
+        softening_sq_arr = softening_params_from_sq(
+            softening_kernel, softening_sq, dtype
+        )
     g_arr = jnp.asarray([G], dtype=dtype).reshape(1)
     pos_padded = jnp.pad(leaf_positions, ((0, 0), (0, 0), (0, _POS_WIDTH - 3)))
     cot_padded = jnp.pad(cot, ((0, 0), (0, 0), (0, _POS_WIDTH - 3)))
@@ -2497,6 +2660,8 @@ def nearfield_leafpair_csr_reverse_pallas(
         cot_padded = jnp.pad(cot_padded, ((0, 0), (0, pad_t), (0, 0)))
         leaf_masses = jnp.pad(leaf_masses, ((0, 0), (0, pad_t)))
         leaf_mask = jnp.pad(leaf_mask, ((0, 0), (0, pad_t)))
+        if per_particle:
+            softening_sq_arr = jnp.pad(softening_sq_arr, ((0, 0), (0, pad_t), (0, 0)))
     if num_warps is None:
         num_warps = max(1, bt // 32)
     accum_dtype = _resolve_accum_dtype(accum, dtype)
@@ -2512,6 +2677,8 @@ def nearfield_leafpair_csr_reverse_pallas(
             out_dtype=partial_dtype,
             include_self=include_self,
             softening_kernel=softening_kernel,
+            per_particle_softening=per_particle,
+            softening_combine=combine_rule,
         )
 
     def _full(arr: Array) -> pl.BlockSpec:
@@ -2522,6 +2689,11 @@ def nearfield_leafpair_csr_reverse_pallas(
     leaf_count = jnp.max(
         jnp.where(leaf_mask, slot_no, jnp.zeros_like(slot_no)), axis=1
     ).astype(jnp.int32)
+    soft_spec = (
+        _full(softening_sq_arr)
+        if per_particle
+        else pl.BlockSpec((2,), lambda c, sub: (0,))
+    )
     kernel = pl.pallas_call(
         _kernel,
         out_shape=jax.ShapeDtypeStruct(
@@ -2538,7 +2710,7 @@ def nearfield_leafpair_csr_reverse_pallas(
             _full(chunks.start),
             _full(chunks.count),
             _full(chunks.is_first),
-            pl.BlockSpec((2,), lambda c, sub: (0,)),
+            soft_spec,
             pl.BlockSpec((1,), lambda c, sub: (0,)),
         ],
         out_specs=pl.BlockSpec((1, bt, _REV_OUT_WIDTH), lambda c, sub: (c, sub, 0)),
@@ -2551,6 +2723,7 @@ def nearfield_leafpair_csr_reverse_pallas(
             f"near_rev_leafpair_csr_t{bt}_c{int(chunk)}_w{leaf_width}_a{accum}"
             f"{'_self' if include_self else ''}"
             f"{'' if softening_kernel == 'plummer' else '_' + softening_kernel}"
+            f"{f'_pps_{combine_rule}' if per_particle else ''}"
         ),
     )
     partials = kernel(
@@ -2572,14 +2745,16 @@ def nearfield_leafpair_csr_reverse_pallas(
         partials, seg, num_segments=num_leaves + 1, indices_are_sorted=True
     )[:num_leaves]
     g_bar = jnp.sum(partials[:, :, 4]).astype(dtype)
-    soft_bar = jnp.sum(partials[:, :, 5]).astype(dtype)
     out = out.astype(dtype)
     if pad_t:
         out = out[:, :leaf_width, :]
+    soft_bar = out[..., 5] if per_particle else jnp.sum(partials[:, :, 5]).astype(dtype)
     return out[..., :3], out[..., 3], soft_bar, g_bar
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(7, 8, 9, 10, 11, 12, 13, 14, 15))
+@functools.partial(
+    jax.custom_vjp, nondiff_argnums=(7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
+)
 def nearfield_leafpair_csr_pallas_cvjp(
     leaf_positions: Array,
     leaf_masses: Array,
@@ -2597,6 +2772,7 @@ def nearfield_leafpair_csr_pallas_cvjp(
     include_self: bool,
     num_target_leaves: int | None = None,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
 ) -> Array:
     """Differentiable :func:`nearfield_leafpair_csr_pallas` (forward byte-identical).
 
@@ -2665,6 +2841,7 @@ def nearfield_leafpair_csr_pallas_cvjp(
         include_self=include_self,
         num_target_leaves=num_target_leaves,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
     )
 
 
@@ -2685,6 +2862,7 @@ def _near_csr_cvjp_fwd(
     include_self,
     num_target_leaves,
     softening_kernel=None,
+    softening_combine=None,
 ):
     out = nearfield_leafpair_csr_pallas(
         leaf_positions,
@@ -2703,6 +2881,7 @@ def _near_csr_cvjp_fwd(
         include_self=include_self,
         num_target_leaves=num_target_leaves,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
     )
     return out, (
         leaf_positions,
@@ -2725,6 +2904,7 @@ def _near_csr_cvjp_bwd(
     include_self,
     num_target_leaves,
     softening_kernel,
+    softening_combine,
     residual,
     cotangent,
 ):
@@ -2758,6 +2938,7 @@ def _near_csr_cvjp_bwd(
         accum=accum,
         include_self=include_self,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
     )
     return (
         pos_bar.astype(leaf_positions.dtype),

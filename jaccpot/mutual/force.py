@@ -61,7 +61,12 @@ from jaccpot.mutual.farfield import (
 )
 from jaccpot.mutual.nearfield import mutual_near_field_forces
 from jaccpot.mutual.topology import MutualTopology
-from jaccpot.softening import resolve_softening_kernel
+from jaccpot.softening import (
+    resolve_softening_combine,
+    resolve_softening_kernel,
+    softening_max_scalar,
+    validate_softening,
+)
 
 __all__ = [
     "MutualCapacities",
@@ -390,6 +395,7 @@ class MutualFMMState:
     pallas_interpret: bool = False
     num_particles_: int = 0
     softening_kernel: str = "plummer"
+    softening_combine: str = "max"
     # Occupancy counters. These are 0-d *arrays*, i.e. pytree children, not aux
     # data -- deliberately. Aux data is part of the treedef and therefore part of
     # the jit cache key, so a counter that changes every rebuild would re-key the
@@ -400,6 +406,7 @@ class MutualFMMState:
     topology_overflow: Array = field(default_factory=_no_overflow)
     overflow_causes: Array = field(default_factory=_no_cause)
     drift_reference: Optional[Array] = None
+    softening_sorted: Optional[Array] = None
 
     @property
     def num_particles(self: "MutualFMMState") -> int:
@@ -475,8 +482,9 @@ def _pad_pair_list(values: Any, cap: int, *, index_dtype: Any) -> Array:
 def build_mutual_state(
     topology: MutualTopology,
     *,
-    softening: float,
+    softening: float | Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     G: float = 1.0,
     use_pallas: bool = False,
     near_chunk_size: Optional[int] = None,
@@ -588,6 +596,10 @@ def build_mutual_state(
         far_target=far_target,
         far_valid=far_valid,
     )
+    fwd_perm = jnp.asarray(topo.forward_permutation, dtype=index_dtype)
+    per_particle = validate_softening(softening, num_particles=int(topo.num_particles))
+    soft_scalar = softening_max_scalar(softening)
+    soft_sorted = jnp.asarray(softening)[fwd_perm] if per_particle else None
     return MutualFMMState(
         num_particles_=int(topo.num_particles),
         num_near_pairs=jnp.asarray(n_near, dtype=jnp.int32),
@@ -606,10 +618,12 @@ def build_mutual_state(
         self_leaves=jnp.arange(topo.num_leaves, dtype=index_dtype),
         far_a=far_a,
         far_b=far_b,
-        forward_permutation=jnp.asarray(topo.forward_permutation, dtype=index_dtype),
+        forward_permutation=fwd_perm,
         inverse_permutation=jnp.asarray(topo.inverse_permutation, dtype=index_dtype),
-        softening=float(softening),
+        softening=soft_scalar,
         softening_kernel=resolve_softening_kernel(softening_kernel),
+        softening_combine=resolve_softening_combine(softening_combine),
+        softening_sorted=soft_sorted,
         G=float(G),
         order=int(topo.order),
         use_pallas=bool(use_pallas),
@@ -735,6 +749,7 @@ _STATE_CHILDREN = (
     "topology_overflow",
     "overflow_causes",
     "drift_reference",
+    "softening_sorted",
 )
 _STATE_AUX = (
     "softening",
@@ -745,6 +760,7 @@ _STATE_AUX = (
     "pallas_interpret",
     "num_particles_",
     "softening_kernel",
+    "softening_combine",
 )
 _TREE_CHILDREN = (
     "leaf_nodes",
@@ -1108,6 +1124,7 @@ def mutual_weighted_accelerations(
     rung: Optional[Array] = None,
     level_weights: Optional[Array] = None,
     return_parts: bool = False,
+    softening: Optional[float | Array] = None,
 ) -> Array | MutualForceResult:
     """Evaluate ``sum_k level_weights[k] * a_k`` in a single mutual traversal.
 
@@ -1147,6 +1164,16 @@ def mutual_weighted_accelerations(
     if level_weights is not None:
         level_weights = jnp.asarray(level_weights, dtype=pos_sorted.dtype)
 
+    if softening is not None:
+        if validate_softening(softening, num_particles=int(positions.shape[0])):
+            soft_eval: float | Array = jnp.asarray(softening)[fwd]
+        else:
+            soft_eval = softening
+    elif state.softening_sorted is not None:
+        soft_eval = state.softening_sorted
+    else:
+        soft_eval = state.softening
+
     near = mutual_near_field_forces(
         pos_sorted,
         mass_sorted,
@@ -1156,8 +1183,9 @@ def mutual_weighted_accelerations(
         near_b=state.near_b,
         near_valid=state.near_valid,
         self_leaves=state.self_leaves,
-        softening=state.softening,
+        softening=soft_eval,
         softening_kernel=state.softening_kernel,
+        softening_combine=state.softening_combine,
         G=state.G,
         rung=rung_sorted,
         level_weights=level_weights,

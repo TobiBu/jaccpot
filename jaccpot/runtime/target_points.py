@@ -1364,6 +1364,12 @@ def _target_walk(
     mac_name = target_mac_type(engine, mac)
     kernel = resolve_softening_kernel(getattr(engine, "softening_kernel", None))
     if softening is None:
+        if getattr(engine, "has_per_particle_softening", False):
+            raise NotImplementedError(
+                "target_points evaluation does not yet combine per-particle "
+                "source softenings; pass an explicit scalar softening=... for "
+                "external target points."
+            )
         eps = float(engine.softening)
         floor = float(engine._walk_separation_floor())
     else:

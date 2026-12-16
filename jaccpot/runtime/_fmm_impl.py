@@ -73,7 +73,13 @@ from jaccpot.config import (
     TreeConfig,
 )
 from jaccpot.operators.real_harmonics import sh_size  # noqa: F401
-from jaccpot.softening import resolve_softening_kernel, support_factor
+from jaccpot.softening import (
+    is_per_particle_softening,
+    resolve_softening_combine,
+    resolve_softening_kernel,
+    softening_max_scalar,
+    support_factor,
+)
 
 from ._adaptive_policy import adaptive_pair_policy  # noqa: F401
 from ._interaction_cache import _InteractionCacheEntry
@@ -382,7 +388,7 @@ class FMMEngine(
         self: "FMMEngine",
         theta: float = 0.5,
         G: float = 1.0,
-        softening: float = 1e-12,
+        softening: Union[float, Array] = 1e-12,
         working_dtype: Optional[DTypeLike] = None,
         *,
         expansion_basis: ExpansionBasis = "solidfmm",
@@ -408,6 +414,7 @@ class FMMEngine(
         dehnen_radius_scale: float = 1.0,
         softening_kernel: Optional[str] = None,
         softening_floor: Optional[float] = None,
+        softening_combine: Optional[str] = None,
         # DualTreeTraversalConfig (replace all four capacities), or a
         # TraversalOverrides / mapping of named capacities (merge onto the
         # preset's resolved sizing). See normalize_traversal_config_request.
@@ -604,6 +611,7 @@ class FMMEngine(
             upward_leaf_batch_size=upward_leaf_batch_size,
         )
         self.softening_kernel = resolve_softening_kernel(softening_kernel)
+        self.softening_combine = resolve_softening_combine(softening_combine)
         if softening_floor is not None and float(softening_floor) < 0.0:
             raise ValueError("softening_floor must be >= 0")
         self.softening_floor = (
@@ -1139,8 +1147,22 @@ class FMMEngine(
             and not self._uses_per_node_effective_theta()
         )
 
-    def _walk_separation_floor(self) -> float:
-        """The walk's separation floor in length units: ``softening_floor`` x softening.
+    @property
+    def has_per_particle_softening(self) -> bool:
+        """Whether this engine was configured with per-particle softening."""
+        return is_per_particle_softening(self.softening)
+
+    @property
+    def softening_max(self) -> float:
+        """Conservative scalar upper bound on the engine's softening length."""
+        override = getattr(self, "_call_softening_override", None)
+        soft_val = self.softening if override is None else override
+        return softening_max_scalar(soft_val)
+
+    def _walk_separation_floor(
+        self, softening: Optional[Union[float, Array]] = None
+    ) -> float:
+        """The walk's separation floor in length units: ``softening_floor`` x max(softening).
 
         An unset ``softening_floor`` takes the kernel's support factor, so a compact
         kernel's far field is exact; Plummer gets none.
@@ -1157,7 +1179,12 @@ class FMMEngine(
         factor = getattr(self, "softening_floor", None)
         if factor is None:
             factor = support_factor(getattr(self, "softening_kernel", "plummer"))
-        return _walk_separation_floor(float(factor) * float(self.softening))
+        factor_f = float(factor)
+        if factor_f == 0.0:
+            return _walk_separation_floor(0.0)
+        if softening is not None:
+            return _walk_separation_floor(factor_f * softening_max_scalar(softening))
+        return _walk_separation_floor(factor_f * float(self.softening_max))
 
     def _resolve_tree_options(
         self,
@@ -1997,6 +2024,7 @@ def compute_gravitational_acceleration(
     softening: Union[float, Array] = 0.0,
     *,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     bounds: Optional[Tuple[Array, Array]] = None,
     leaf_size: int = 16,
     max_order: int = 2,
@@ -2044,6 +2072,7 @@ def compute_gravitational_acceleration(
         G=G,
         softening=softening,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
     )
     return fmm.compute_accelerations(
         positions,

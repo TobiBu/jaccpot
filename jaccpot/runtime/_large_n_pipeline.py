@@ -13,6 +13,7 @@ from jaxtyping import Array
 
 from jaccpot._env import env_choice, env_float, env_int
 from jaccpot._jax_compat import Tracer
+from jaccpot.softening import is_per_particle_softening
 
 # `_read_large_n_env_config` is re-imported although only its memoising wrapper
 # is called here: it was a module attribute of this module before Tier 1.8, and
@@ -1292,6 +1293,7 @@ def prepare_large_n_state(
     execution_config_override: Optional[Any] = None,
     large_n_env_cfg_override: Optional[dict[str, Any]] = None,
     return_compiled_state: bool = False,
+    softening_input: Optional[Array] = None,
 ) -> Union[LargeNPreparedState, LargeNCompiledState]:
     """Prepare the slim large-N state using the dedicated narrow path.
     "Narrow" is the point: this path materialises only the artifacts the fast
@@ -1890,6 +1892,20 @@ def prepare_large_n_state(
     _record_nf("_refresh_timing_nearfield_neighbor_padding_seconds", substage_t0)
 
     substage_t0 = _now()
+    soft_for_state = softening_input
+    if soft_for_state is None and is_per_particle_softening(
+        getattr(fmm, "softening", 0.0)
+    ):
+        soft_for_state = jnp.asarray(
+            getattr(fmm, "softening"), dtype=positions_arr.dtype
+        )
+    softening_sorted = (
+        jnp.asarray(soft_for_state, dtype=positions_arr.dtype)[
+            jnp.asarray(tree_artifacts.tree.particle_indices, dtype=INDEX_DTYPE)
+        ]
+        if soft_for_state is not None
+        else None
+    )
     out_state = LargeNPreparedState(
         tree=tree_artifacts.tree,
         local_data=dual_downward_artifacts.downward.locals,
@@ -1956,6 +1972,7 @@ def prepare_large_n_state(
         force_scale_far_sorted=getattr(
             dual_downward_artifacts, "force_scale_far_sorted", None
         ),
+        softening_sorted=softening_sorted,
     )
     _record_nf("_refresh_timing_nearfield_state_pack_seconds", substage_t0)
     if refresh_timing_active:
@@ -2284,11 +2301,15 @@ def evaluate_large_n_state(
         def _fastlane_body(state_in: Any, params_in: Any = None) -> Any:
             # the engine's G and softening (literals), or the caller's parameters
             g_far = float(getattr(fmm, "G")) if params_in is None else params_in.G
-            near_kw = (
-                {}
-                if params_in is None
-                else {"G": params_in.G, "softening_sq": params_in.eps2}
-            )
+            if params_in is None:
+                near_kw: dict[str, Any] = {}
+            else:
+                eps2_arg = params_in.eps2
+                if is_per_particle_softening(eps2_arg):
+                    eps2_arg = jnp.asarray(eps2_arg)[
+                        jnp.asarray(state_in.tree.particle_indices, dtype=INDEX_DTYPE)
+                    ]
+                near_kw = {"G": params_in.G, "softening_sq": eps2_arg}
             near_scale = jnp.zeros_like(state_in.positions_sorted[:, 0])
             if bool(disable_near_eval):
                 near_acc = jnp.zeros_like(state_in.positions_sorted)
@@ -2393,17 +2414,30 @@ def evaluate_large_n_state(
 
         # the parameters' part of the key: the engine's values, or the caller's
         # static values and the structure of its traced ones (not their values)
-        params_key: tuple = (
-            (float(getattr(fmm, "G")), float(getattr(fmm, "softening")))
-            if force_params is None
-            else (
+        if force_params is None:
+            if (
+                is_per_particle_softening(getattr(fmm, "softening"))
+                or state_prepared.softening_sorted is not None
+            ):
+                params_key: tuple = (
+                    float(getattr(fmm, "G")),
+                    "per_particle",
+                    str(getattr(fmm, "softening_combine", "max")),
+                )
+            else:
+                params_key = (
+                    float(getattr(fmm, "G")),
+                    float(getattr(fmm, "softening")),
+                )
+        else:
+            params_key = (
                 jax.tree_util.tree_structure(force_params),
                 tuple(
                     (jnp.shape(x), jnp.result_type(x).name)
                     for x in jax.tree_util.tree_leaves(force_params)
                 ),
+                str(getattr(fmm, "softening_combine", "max")),
             )
-        )
         compiled = _large_n_fastlane_eval_fn(
             fmm,
             state_prepared if force_params is None else (state_prepared, force_params),
@@ -2549,8 +2583,28 @@ def evaluate_large_n_state(
             else jnp.zeros((leaf_nodes.shape[0], 0, 0), dtype=bool)
         ),
         G=float(getattr(fmm, "G")),
-        softening=float(getattr(fmm, "softening")),
+        softening=(
+            0.0
+            if (
+                state_prepared.softening_sorted is not None
+                or is_per_particle_softening(getattr(fmm, "softening"))
+            )
+            else float(getattr(fmm, "softening"))
+        ),
         softening_kernel=getattr(fmm, "softening_kernel", None),
+        softening_combine=getattr(fmm, "softening_combine", None),
+        softening_sorted=(
+            state_prepared.softening_sorted
+            if state_prepared.softening_sorted is not None
+            else (
+                jnp.asarray(
+                    getattr(fmm, "softening"),
+                    dtype=state_prepared.positions_sorted.dtype,
+                )[jnp.asarray(state_prepared.tree.particle_indices, dtype=INDEX_DTYPE)]
+                if is_per_particle_softening(getattr(fmm, "softening"))
+                else None
+            )
+        ),
         order=local_order,
         expansion_basis="solidfmm",
         max_leaf_size=max_leaf_size,
@@ -2695,11 +2749,15 @@ def evaluate_large_n_potential(
 
     def _fastlane_potential_body(state_in: Any, params_in: Any = None) -> Any:
         g_far = float(getattr(fmm, "G")) if params_in is None else params_in.G
-        near_kw = (
-            {}
-            if params_in is None
-            else {"G": params_in.G, "softening_sq": params_in.eps2}
-        )
+        if params_in is None:
+            near_kw: dict[str, Any] = {}
+        else:
+            eps2_arg = params_in.eps2
+            if is_per_particle_softening(eps2_arg):
+                eps2_arg = jnp.asarray(eps2_arg)[
+                    jnp.asarray(state_in.tree.particle_indices, dtype=INDEX_DTYPE)
+                ]
+            near_kw = {"G": params_in.G, "softening_sq": eps2_arg}
         _, near_pot = evaluate_large_n_nearfield_fast_lane(
             fmm, state_in, return_potential=True, **near_kw
         )
@@ -2727,17 +2785,27 @@ def evaluate_large_n_potential(
             )
         )
 
-    params_key: tuple = (
-        (float(getattr(fmm, "G")), float(getattr(fmm, "softening")))
-        if force_params is None
-        else (
+    if force_params is None:
+        if (
+            is_per_particle_softening(getattr(fmm, "softening"))
+            or state_prepared.softening_sorted is not None
+        ):
+            params_key: tuple = (
+                float(getattr(fmm, "G")),
+                "per_particle",
+                str(getattr(fmm, "softening_combine", "max")),
+            )
+        else:
+            params_key = (float(getattr(fmm, "G")), float(getattr(fmm, "softening")))
+    else:
+        params_key = (
             jax.tree_util.tree_structure(force_params),
             tuple(
                 (jnp.shape(x), jnp.result_type(x).name)
                 for x in jax.tree_util.tree_leaves(force_params)
             ),
+            str(getattr(fmm, "softening_combine", "max")),
         )
-    )
     compiled = _large_n_fastlane_eval_fn(
         fmm,
         state_prepared if force_params is None else (state_prepared, force_params),

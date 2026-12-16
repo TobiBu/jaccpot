@@ -25,6 +25,7 @@ from .production import GalaxySettings, ProductionRunner, SegmentConfig
 from .runtime.fused_provider import FusedForceProvider
 from .runtime.fused_topology import ForceParams
 from .runtime.grad_rollout import RolloutResult, differentiable_rollout
+from .softening import softening_from_species
 from .solver import FastMultipoleMethod
 
 __all__ = [
@@ -50,4 +51,5 @@ __all__ = [
     "TreeConfig",
     "differentiable_rollout",
     "direct_sum_gravitational_acceleration",
+    "softening_from_species",
 ]

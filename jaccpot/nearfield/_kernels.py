@@ -34,12 +34,15 @@ from jaxtyping import Array, Bool, Float, jaxtyped
 from jaccpot._env import env_int
 from jaccpot.runtime.grad_options import analytic_p2p_vjp_enabled
 from jaccpot.softening import (
+    combine_pair_softening_params,
     masked_pair_factors,
+    per_particle_softening_params_from_sq,
+    resolve_softening_combine,
     resolve_softening_kernel,
     softening_params_from_sq,
 )
 
-from .grad import _pair_accel_cvjp
+from .grad import _pair_accel_cvjp, _pair_accel_per_particle_cvjp
 
 __all__: list[str] = []
 
@@ -57,6 +60,8 @@ def _self_contributions(
     *,
     softening_sq: Union[float, Array],
     softening_kernel: Optional[str] = None,
+    leaf_softening_sq: Optional[Float[Array, "leaves w"]] = None,
+    softening_combine: Optional[str] = None,
     G: Array,
     compute_potential: Literal[True],
 ) -> Tuple[Array, Array]: ...
@@ -70,6 +75,8 @@ def _self_contributions(
     *,
     softening_sq: Union[float, Array],
     softening_kernel: Optional[str] = None,
+    leaf_softening_sq: Optional[Float[Array, "leaves w"]] = None,
+    softening_combine: Optional[str] = None,
     G: Array,
     compute_potential: Literal[False],
 ) -> Tuple[Array, None]: ...
@@ -83,6 +90,8 @@ def _self_contributions(
     *,
     softening_sq: Union[float, Array],
     softening_kernel: Optional[str] = None,
+    leaf_softening_sq: Optional[Float[Array, "leaves w"]] = None,
+    softening_combine: Optional[str] = None,
     G: Array,
     compute_potential: bool,
 ) -> Tuple[Array, Optional[Array]]: ...
@@ -96,6 +105,8 @@ def _self_contributions(
     *,
     softening_sq: Union[float, Array],
     softening_kernel: Optional[str] = None,
+    leaf_softening_sq: Optional[Float[Array, "leaves w"]] = None,
+    softening_combine: Optional[str] = None,
     G: Array,
     compute_potential: bool,
 ) -> Tuple[Array, Optional[Array]]:
@@ -144,16 +155,37 @@ def _self_contributions(
     dtype = leaf_positions.dtype
     leaf_size = leaf_positions.shape[1]
     identity = jnp.eye(leaf_size, dtype=bool)
-    params = softening_params_from_sq(softening_kernel, softening_sq, dtype)
+    per_particle = leaf_softening_sq is not None
+    combine = resolve_softening_combine(softening_combine)
+    if per_particle:
+        leaf_sp = per_particle_softening_params_from_sq(
+            softening_kernel, leaf_softening_sq, combine=combine, dtype=dtype
+        )
+        params = None
+    else:
+        leaf_sp = None
+        params = softening_params_from_sq(softening_kernel, softening_sq, dtype)
 
-    def compute_single(args: tuple[Array, Array, Array]) -> tuple[Array, Array]:
-        positions_leaf, masses_leaf, mask_leaf = args
+    def compute_single(args: tuple[Array, ...]) -> tuple[Array, Array]:
+        if per_particle:
+            positions_leaf, masses_leaf, mask_leaf, sp_leaf = args
+            pair_params = combine_pair_softening_params(
+                sp_leaf[:, None, 0],
+                sp_leaf[:, None, 1],
+                sp_leaf[None, :, 0],
+                sp_leaf[None, :, 1],
+                softening_kernel,
+                combine,
+            )
+        else:
+            positions_leaf, masses_leaf, mask_leaf = args
+            pair_params = params
         diff = positions_leaf[:, None, :] - positions_leaf[None, :, :]
         r2 = jnp.sum(diff * diff, axis=-1)
 
         pair_mask = mask_leaf[:, None] & mask_leaf[None, :] & (~identity)
         inv_dist3, inv_r, _ = masked_pair_factors(
-            r2, pair_mask, params, softening_kernel, potential=True
+            r2, pair_mask, pair_params, softening_kernel, potential=True
         )
 
         weighted = inv_dist3[:, :, None] * masses_leaf[None, :, None]
@@ -168,23 +200,8 @@ def _self_contributions(
 
         return accel_leaf, pot_leaf
 
-    # Rematerialize the per-leaf block. ``compute_single`` builds (W, W, 3) and
-    # (W, W) intermediates, and the scan retains them for EVERY leaf, so the
-    # residual is O(leaves * W^2) -- N*W in practice, i.e. ~1.4 GB at N=200000 and
-    # ~7.5 GB at N=1048576 on the canonical leaf-256 config. Its inputs are only
-    # the (W, 3) / (W,) slices of one leaf, so remat trades one extra intra-leaf
-    # pass for a W-fold reduction.
-    #
-    # Note this term is NOT covered by ``_pair_accel_cvjp``: that rule handles
-    # cross-leaf pair blocks, while intra-leaf self interaction is computed here.
     _compute_single_remat = jax.checkpoint(compute_single)
 
-    # Batch the scan: one leaf per step is 5 launches of ~2 us each per leaf
-    # (7.5 ms at N=200k/leaf 256, 15 ms at leaf 128 where the GPU sits 41 %
-    # idle -- measured 2026-09-06). Vmapping ``batch`` leaves per step cuts the
-    # launch count by ``batch`` for ``batch * W^2 * 3`` words of live
-    # intermediates (25 MB at 32 x 256), so the remat argument above still
-    # holds per step. 1 restores the historical one-leaf-per-step scan.
     batch = env_int("JACCPOT_NEARFIELD_SELF_BATCH", 32, minimum=1)
     num_leaves = int(leaf_positions.shape[0])
     if batch > 1 and num_leaves > 0:
@@ -193,8 +210,12 @@ def _self_contributions(
             leaf_positions_b = jnp.pad(leaf_positions, ((0, pad), (0, 0), (0, 0)))
             leaf_masses_b = jnp.pad(leaf_masses, ((0, pad), (0, 0)))
             mask_b = jnp.pad(mask, ((0, pad), (0, 0)))
+            leaf_sp_b = (
+                jnp.pad(leaf_sp, ((0, pad), (0, 0), (0, 0))) if per_particle else None
+            )
         else:
             leaf_positions_b, leaf_masses_b, mask_b = leaf_positions, leaf_masses, mask
+            leaf_sp_b = leaf_sp
         n_steps = (num_leaves + pad) // batch
         leaf_positions_b = leaf_positions_b.reshape(
             (n_steps, batch) + tuple(leaf_positions.shape[1:])
@@ -203,17 +224,22 @@ def _self_contributions(
             (n_steps, batch) + tuple(leaf_masses.shape[1:])
         )
         mask_b = mask_b.reshape((n_steps, batch) + tuple(mask.shape[1:]))
+        scan_xs: tuple[Array, ...]
+        if per_particle:
+            assert leaf_sp_b is not None and leaf_sp is not None
+            leaf_sp_b = leaf_sp_b.reshape((n_steps, batch) + tuple(leaf_sp.shape[1:]))
+            scan_xs = (leaf_positions_b, leaf_masses_b, mask_b, leaf_sp_b)
+        else:
+            scan_xs = (leaf_positions_b, leaf_masses_b, mask_b)
         _compute_batch = jax.vmap(_compute_single_remat)
 
         def scan_step_batched(
-            carry: Any, args: tuple[Array, Array, Array]
+            carry: Any, args: tuple[Array, ...]
         ) -> tuple[Any, tuple[Array, Array]]:
             accel_b, pot_b = _compute_batch(args)
             return carry, (accel_b, pot_b)
 
-        _, (accels_b, potentials_b) = lax.scan(
-            scan_step_batched, None, (leaf_positions_b, leaf_masses_b, mask_b)
-        )
+        _, (accels_b, potentials_b) = lax.scan(scan_step_batched, None, scan_xs)
         accels = accels_b.reshape((n_steps * batch,) + tuple(accels_b.shape[2:]))[
             :num_leaves
         ]
@@ -225,15 +251,20 @@ def _self_contributions(
         return accels, None
 
     def scan_step(
-        carry: Any, args: tuple[Array, Array, Array]
+        carry: Any, args: tuple[Array, ...]
     ) -> tuple[Any, tuple[Array, Array]]:
         accel_leaf, pot_leaf = _compute_single_remat(args)
         return carry, (accel_leaf, pot_leaf)
 
+    scan_inputs: tuple[Array, ...] = (
+        (leaf_positions, leaf_masses, mask, leaf_sp)
+        if per_particle
+        else (leaf_positions, leaf_masses, mask)
+    )
     _, (accels, potentials) = lax.scan(
         scan_step,
         None,
-        (leaf_positions, leaf_masses, mask),
+        scan_inputs,
     )
 
     if compute_potential:
@@ -251,6 +282,9 @@ def _pair_contributions(
     *,
     softening_sq: Union[float, Array],
     softening_kernel: Optional[str] = None,
+    target_softening_sq: Optional[Float[Array, "w"]] = None,
+    source_softening_sq: Optional[Float[Array, "sw"]] = None,
+    softening_combine: Optional[str] = None,
     G: Array,
     compute_potential: bool,
 ) -> Tuple[Array, Optional[Array]]:
@@ -300,15 +334,36 @@ def _pair_contributions(
     source_active = source_mask
     mass_effective = jnp.where(source_active, source_mass, 0.0)
 
-    params = softening_params_from_sq(softening_kernel, softening_sq, dtype)
+    per_particle = target_softening_sq is not None and source_softening_sq is not None
+    combine = resolve_softening_combine(softening_combine)
+    if per_particle:
+        tgt_sp = per_particle_softening_params_from_sq(
+            softening_kernel, target_softening_sq, combine=combine, dtype=dtype
+        )
+        src_sp = per_particle_softening_params_from_sq(
+            softening_kernel, source_softening_sq, combine=combine, dtype=dtype
+        )
+        params = None
+    else:
+        tgt_sp = None
+        src_sp = None
+        params = softening_params_from_sq(softening_kernel, softening_sq, dtype)
 
-    def when_valid(pos: Array) -> tuple[Array, Array]:
+    def when_valid(operand: Any) -> tuple[Array, Array]:
+        if per_particle:
+            pos, sp_t = operand
+            pair_params = combine_pair_softening_params(
+                sp_t[0], sp_t[1], src_sp[:, 0], src_sp[:, 1], softening_kernel, combine
+            )
+        else:
+            pos = operand
+            pair_params = params
         diff = pos - source_pos
         r2 = jnp.sum(diff * diff, axis=1)
         mask_src = source_active
 
         inv_dist3, inv_r, _ = masked_pair_factors(
-            r2, mask_src, params, softening_kernel, potential=True
+            r2, mask_src, pair_params, softening_kernel, potential=True
         )
 
         weighted = inv_dist3[:, None] * mass_effective[:, None]
@@ -322,9 +377,14 @@ def _pair_contributions(
         return accel, pot
 
     def scan_step(
-        carry: Any, data: tuple[Array, Array]
+        carry: Any, data: tuple[Array, ...]
     ) -> tuple[Any, tuple[Array, Array]]:
-        pos, valid = data
+        if per_particle:
+            pos, valid, sp_t = data
+            operand: Any = (pos, sp_t)
+        else:
+            pos, valid = data
+            operand = pos
 
         accel, pot = lax.cond(
             valid,
@@ -333,14 +393,19 @@ def _pair_contributions(
                 jnp.zeros((3,), dtype=dtype),
                 jnp.zeros((), dtype=dtype),
             ),
-            pos,
+            operand,
         )
         return carry, (accel, pot)
 
+    scan_data: tuple[Array, ...] = (
+        (target_positions, target_mask, tgt_sp)
+        if per_particle
+        else (target_positions, target_mask)
+    )
     _, (accels, potentials) = lax.scan(
         scan_step,
         None,
-        (target_positions, target_mask),
+        scan_data,
     )
 
     if compute_potential:
@@ -350,7 +415,10 @@ def _pair_contributions(
     return accels, None
 
 
-@partial(jax.jit, static_argnames=("compute_potential", "softening_kernel"))
+@partial(
+    jax.jit,
+    static_argnames=("compute_potential", "softening_kernel", "softening_combine"),
+)
 @jaxtyped(typechecker=beartype)
 def _pair_contributions_batched(
     target_positions: Float[Array, "pairs w 3"],
@@ -361,6 +429,9 @@ def _pair_contributions_batched(
     *,
     softening_sq: Union[float, Array],
     softening_kernel: Optional[str] = None,
+    target_softening_sq: Optional[Float[Array, "pairs w"]] = None,
+    source_softening_sq: Optional[Float[Array, "pairs sw"]] = None,
+    softening_combine: Optional[str] = None,
     G: Array,
     compute_potential: bool,
 ) -> Tuple[Array, Optional[Array]]:
@@ -407,12 +478,24 @@ def _pair_contributions_batched(
         ``(accelerations, potentials)``; the second element is ``None`` unless
         ``compute_potential``.
     """
+    per_particle = target_softening_sq is not None and source_softening_sq is not None
     if analytic_p2p_vjp_enabled() and not compute_potential:
-        # Accel-only path (the differentiable path): route through the analytic
-        # symmetric-tidal-tensor custom_vjp. Forward is byte-identical; masks are
-        # passed as 0/1 floats and softening/G as arrays so the reverse needs no
-        # closure over tracers.
         dtype = target_positions.dtype
+        if per_particle:
+            assert target_softening_sq is not None and source_softening_sq is not None
+            accels = _pair_accel_per_particle_cvjp(
+                target_positions,
+                source_positions,
+                source_masses,
+                target_mask.astype(dtype),
+                source_mask.astype(dtype),
+                jnp.asarray(target_softening_sq, dtype=dtype),
+                jnp.asarray(source_softening_sq, dtype=dtype),
+                jnp.asarray(G, dtype=dtype),
+                resolve_softening_kernel(softening_kernel),
+                resolve_softening_combine(softening_combine),
+            )
+            return accels, None
         accels = _pair_accel_cvjp(
             target_positions,
             source_positions,
@@ -428,7 +511,24 @@ def _pair_contributions_batched(
     r2 = jnp.sum(diff * diff, axis=-1)
     pair_mask = target_mask[:, :, None] & source_mask[:, None, :]
 
-    params = softening_params_from_sq(softening_kernel, softening_sq, r2.dtype)
+    if per_particle:
+        combine = resolve_softening_combine(softening_combine)
+        tgt_sp = per_particle_softening_params_from_sq(
+            softening_kernel, target_softening_sq, combine=combine, dtype=r2.dtype
+        )
+        src_sp = per_particle_softening_params_from_sq(
+            softening_kernel, source_softening_sq, combine=combine, dtype=r2.dtype
+        )
+        params = combine_pair_softening_params(
+            tgt_sp[:, :, None, 0],
+            tgt_sp[:, :, None, 1],
+            src_sp[:, None, :, 0],
+            src_sp[:, None, :, 1],
+            softening_kernel,
+            combine,
+        )
+    else:
+        params = softening_params_from_sq(softening_kernel, softening_sq, r2.dtype)
     inv_dist3, inv_r, _ = masked_pair_factors(
         r2, pair_mask, params, softening_kernel, potential=True
     )
@@ -445,7 +545,10 @@ def _pair_contributions_batched(
     return accels, None
 
 
-@partial(jax.jit, static_argnames=("compute_potential", "softening_kernel"))
+@partial(
+    jax.jit,
+    static_argnames=("compute_potential", "softening_kernel", "softening_combine"),
+)
 @jaxtyped(typechecker=beartype)
 def _pair_contributions_batched_componentwise(
     target_positions: Float[Array, "pairs w 3"],
@@ -456,6 +559,9 @@ def _pair_contributions_batched_componentwise(
     *,
     softening_sq: Union[float, Array],
     softening_kernel: Optional[str] = None,
+    target_softening_sq: Optional[Float[Array, "pairs w"]] = None,
+    source_softening_sq: Optional[Float[Array, "pairs sw"]] = None,
+    softening_combine: Optional[str] = None,
     G: Array,
     compute_potential: bool,
 ) -> Tuple[Array, Optional[Array]]:
@@ -503,7 +609,24 @@ def _pair_contributions_batched_componentwise(
     r2 = dx * dx + dy * dy + dz * dz
     pair_mask = target_mask[:, :, None] & source_mask[:, None, :]
 
-    params = softening_params_from_sq(softening_kernel, softening_sq, r2.dtype)
+    if target_softening_sq is not None and source_softening_sq is not None:
+        combine = resolve_softening_combine(softening_combine)
+        tgt_sp = per_particle_softening_params_from_sq(
+            softening_kernel, target_softening_sq, combine=combine, dtype=r2.dtype
+        )
+        src_sp = per_particle_softening_params_from_sq(
+            softening_kernel, source_softening_sq, combine=combine, dtype=r2.dtype
+        )
+        params = combine_pair_softening_params(
+            tgt_sp[:, :, None, 0],
+            tgt_sp[:, :, None, 1],
+            src_sp[:, None, :, 0],
+            src_sp[:, None, :, 1],
+            softening_kernel,
+            combine,
+        )
+    else:
+        params = softening_params_from_sq(softening_kernel, softening_sq, r2.dtype)
     inv_dist3, inv_r, _ = masked_pair_factors(
         r2, pair_mask, params, softening_kernel, potential=True
     )
@@ -600,4 +723,46 @@ def _bucketed_chunk_pair_accels(
 
 _bucketed_chunk_pair_accels_remat = jax.checkpoint(
     _bucketed_chunk_pair_accels, static_argnums=(8,)
+)
+
+
+def _bucketed_chunk_pair_accels_per_particle(
+    leaf_positions: Array,
+    leaf_masses: Array,
+    leaf_mask: Array,
+    leaf_softening_sq: Array,
+    target_leaf_local: Array,
+    source_leaf_local: Array,
+    valid_edge: Array,
+    G: Array,
+    softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
+) -> Tuple[Array, Array]:
+    """Per-particle softening twin of :func:`_bucketed_chunk_pair_accels`."""
+    target_positions = leaf_positions[target_leaf_local]
+    target_mask = leaf_mask[target_leaf_local] & valid_edge[:, None]
+    source_positions = leaf_positions[source_leaf_local]
+    source_masses = leaf_masses[source_leaf_local]
+    source_mask = leaf_mask[source_leaf_local] & valid_edge[:, None]
+    target_soft_sq = leaf_softening_sq[target_leaf_local]
+    source_soft_sq = leaf_softening_sq[source_leaf_local]
+    pair_acc, _ = _pair_contributions_batched(
+        target_positions,
+        target_mask,
+        source_positions,
+        source_masses,
+        source_mask,
+        softening_sq=jnp.zeros((), dtype=leaf_positions.dtype),
+        softening_kernel=softening_kernel,
+        target_softening_sq=target_soft_sq,
+        source_softening_sq=source_soft_sq,
+        softening_combine=softening_combine,
+        G=G,
+        compute_potential=False,
+    )
+    return pair_acc, target_mask
+
+
+_bucketed_chunk_pair_accels_per_particle_remat = jax.checkpoint(
+    _bucketed_chunk_pair_accels_per_particle, static_argnums=(8, 9)
 )

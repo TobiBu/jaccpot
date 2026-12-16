@@ -42,8 +42,12 @@ from jaxtyping import Array, Bool, Float, jaxtyped
 
 from jaccpot.pallas._compat import KernelRef, pallas_backend_kwargs
 from jaccpot.softening import (
+    combine_pair_softening_params,
     masked_pair_factors,
     pair_softening_sq_derivative,
+    pair_softening_sq_weights,
+    per_particle_softening_params_from_sq,
+    resolve_softening_combine,
     resolve_softening_kernel,
     softening_params_from_sq,
 )
@@ -1579,4 +1583,765 @@ def _mutual_leafpair_block_cvjp_bwd(
 
 mutual_leafpair_block_cvjp.defvjp(
     _mutual_leafpair_block_cvjp_fwd, _mutual_leafpair_block_cvjp_bwd
+)
+
+
+# ---------------------------------------------------------------------------
+# Per-particle softening Pallas mutual kernels (forward, VJP, custom_vjp).
+# Scalar kernels above stay bit-for-bit untouched.
+# ---------------------------------------------------------------------------
+
+
+def _block_tile_per_particle(
+    a_xyz: tuple[Array, Array, Array],
+    ma: Array,
+    va_f: Array,
+    b_xyz: tuple[Array, Array, Array],
+    mb: Array,
+    vb_f: Array,
+    weight: Optional[Array],
+    sa_pair: tuple[Array, Array],
+    sb_pair: tuple[Array, Array],
+    g_value: Array,
+    *,
+    exclude_diagonal: bool,
+    softening_kernel: str = "plummer",
+    softening_combine: str = "max",
+) -> tuple[Array, Array, Array]:
+    ax, ay, az = a_xyz
+    bx, by, bz = b_xyz
+    dx = bx[None, :] - ax[:, None]
+    dy = by[None, :] - ay[:, None]
+    dz = bz[None, :] - az[:, None]
+
+    valid = (va_f[:, None] > 0.5) & (vb_f[None, :] > 0.5)
+    if exclude_diagonal:
+        rows = lax.broadcasted_iota(jnp.int32, valid.shape, 0)
+        cols = lax.broadcasted_iota(jnp.int32, valid.shape, 1)
+        valid = valid & (rows != cols)
+
+    pair_params = combine_pair_softening_params(
+        sa_pair[0][:, None],
+        sa_pair[1][:, None],
+        sb_pair[0][None, :],
+        sb_pair[1][None, :],
+        softening_kernel,
+        softening_combine,
+    )
+    inv_r3 = masked_pair_factors(
+        dx * dx + dy * dy + dz * dz, valid, pair_params, softening_kernel
+    )[0]
+    scale = g_value * ma[:, None] * mb[None, :] * inv_r3
+    if weight is not None:
+        scale = scale * weight
+    return scale * dx, scale * dy, scale * dz
+
+
+def _mutual_leafpair_per_particle_kernel(
+    xa_ref: KernelRef,
+    ma_ref: KernelRef,
+    va_ref: KernelRef,
+    xb_ref: KernelRef,
+    mb_ref: KernelRef,
+    vb_ref: KernelRef,
+    ra_ref: KernelRef,
+    rb_ref: KernelRef,
+    lw_ref: KernelRef,
+    sa_ref: KernelRef,
+    sb_ref: KernelRef,
+    g_ref: KernelRef,
+    fa_ref: KernelRef,
+    fb_ref: KernelRef,
+    *,
+    num_levels: int,
+    exclude_diagonal: bool,
+    emit_b: bool,
+    softening_kernel: str = "plummer",
+    softening_combine: str = "max",
+) -> None:
+    weight = (
+        None
+        if num_levels <= 0
+        else _pair_weight_tile(ra_ref[0], rb_ref[0], lw_ref[...], num_levels)
+    )
+    fx, fy, fz = _block_tile_per_particle(
+        (xa_ref[0, :, 0], xa_ref[0, :, 1], xa_ref[0, :, 2]),
+        ma_ref[0],
+        va_ref[0],
+        (xb_ref[0, :, 0], xb_ref[0, :, 1], xb_ref[0, :, 2]),
+        mb_ref[0],
+        vb_ref[0],
+        weight,
+        (sa_ref[0, :, 0], sa_ref[0, :, 1]),
+        (sb_ref[0, :, 0], sb_ref[0, :, 1]),
+        g_ref[0],
+        exclude_diagonal=exclude_diagonal,
+        softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
+    )
+    zero = jnp.zeros_like(ma_ref[0])
+    fa_ref[0, :, 0] = jnp.sum(fx, axis=1)
+    fa_ref[0, :, 1] = jnp.sum(fy, axis=1)
+    fa_ref[0, :, 2] = jnp.sum(fz, axis=1)
+    fa_ref[0, :, 3] = zero
+    if emit_b:
+        fb_ref[0, :, 0] = -jnp.sum(fx, axis=0)
+        fb_ref[0, :, 1] = -jnp.sum(fy, axis=0)
+        fb_ref[0, :, 2] = -jnp.sum(fz, axis=0)
+        fb_ref[0, :, 3] = zero
+    else:
+        fb_ref[0, :, 0] = zero
+        fb_ref[0, :, 1] = zero
+        fb_ref[0, :, 2] = zero
+        fb_ref[0, :, 3] = zero
+
+
+def _block_vjp_tiles_per_particle(
+    a_xyz: tuple[Array, Array, Array],
+    ma: Array,
+    va_f: Array,
+    b_xyz: tuple[Array, Array, Array],
+    mb: Array,
+    vb_f: Array,
+    weight: Optional[Array],
+    sa_pair: tuple[Array, Array],
+    sb_pair: tuple[Array, Array],
+    g_value: Array,
+    fa_bar_xyz: tuple[Array, Array, Array],
+    fb_bar_xyz: tuple[Array, Array, Array],
+    *,
+    exclude_diagonal: bool,
+    level_hits: Optional[Array] = None,
+    softening_kernel: str = "plummer",
+    softening_combine: str = "max",
+) -> tuple[
+    tuple[Array, Array, Array],
+    Array,
+    tuple[Array, Array, Array],
+    Array,
+    Optional[Array],
+    Array,
+    Array,
+    Array,
+]:
+    ax, ay, az = a_xyz
+    bx_pos, by_pos, bz_pos = b_xyz
+    dx = bx_pos[None, :] - ax[:, None]
+    dy = by_pos[None, :] - ay[:, None]
+    dz = bz_pos[None, :] - az[:, None]
+
+    valid = (va_f[:, None] > 0.5) & (vb_f[None, :] > 0.5)
+    if exclude_diagonal:
+        rows = lax.broadcasted_iota(jnp.int32, valid.shape, 0)
+        cols = lax.broadcasted_iota(jnp.int32, valid.shape, 1)
+        valid = valid & (rows != cols)
+
+    p0_a, p1_a = sa_pair[0][:, None], sa_pair[1][:, None]
+    p0_b, p1_b = sb_pair[0][None, :], sb_pair[1][None, :]
+    pair_params = combine_pair_softening_params(
+        p0_a, p1_a, p0_b, p1_b, softening_kernel, softening_combine
+    )
+    r2 = dx * dx + dy * dy + dz * dz
+    inv_r3, _, dgr = masked_pair_factors(
+        r2, valid, pair_params, softening_kernel, derivative=True
+    )
+    dgde = jnp.where(
+        valid,
+        pair_softening_sq_derivative(
+            jnp.where(valid, r2, 1.0), pair_params, softening_kernel
+        ),
+        0.0,
+    )
+
+    pair = inv_r3 * ma[:, None] * mb[None, :]
+    base = g_value * inv_r3
+    if weight is not None:
+        base = base * weight
+    scale = base * ma[:, None] * mb[None, :]
+
+    fax, fay, faz = fa_bar_xyz
+    fbx, fby, fbz = fb_bar_xyz
+    bx = fax[:, None] - fbx[None, :]
+    by = fay[:, None] - fby[None, :]
+    bz = faz[:, None] - fbz[None, :]
+
+    dot = dx * bx + dy * by + dz * bz
+    wmm = g_value * ma[:, None] * mb[None, :]
+    if weight is not None:
+        wmm = wmm * weight
+    radial = wmm * dgr * dot
+
+    drbar_x = scale * bx + radial * dx
+    drbar_y = scale * by + radial * dy
+    drbar_z = scale * bz + radial * dz
+
+    xa_bar = (
+        -jnp.sum(drbar_x, axis=1),
+        -jnp.sum(drbar_y, axis=1),
+        -jnp.sum(drbar_z, axis=1),
+    )
+    xb_bar = (
+        jnp.sum(drbar_x, axis=0),
+        jnp.sum(drbar_y, axis=0),
+        jnp.sum(drbar_z, axis=0),
+    )
+    ma_bar = jnp.sum(base * mb[None, :] * dot, axis=1)
+    mb_bar = jnp.sum(base * ma[:, None] * dot, axis=0)
+
+    unweighted = g_value * pair * dot
+    if weight is not None:
+        assert level_hits is not None
+        lw_bar = jnp.sum(
+            jnp.sum(level_hits.astype(unweighted.dtype) * unweighted[None], axis=2),
+            axis=1,
+        )
+        g_bar = jnp.sum(jnp.sum(pair * weight * dot, axis=1), axis=0)
+    else:
+        lw_bar = None
+        g_bar = jnp.sum(jnp.sum(pair * dot, axis=1), axis=0)
+
+    w_a, w_b = pair_softening_sq_weights(p0_a, p0_b, softening_combine)
+    pair_soft_bar = wmm * dgde * dot
+    sa_bar = jnp.sum(pair_soft_bar * w_a, axis=1)
+    sb_bar = jnp.sum(pair_soft_bar * w_b, axis=0)
+    return xa_bar, ma_bar, xb_bar, mb_bar, lw_bar, sa_bar, sb_bar, g_bar
+
+
+def _mutual_leafpair_per_particle_vjp_kernel(
+    xa_ref: KernelRef,
+    ma_ref: KernelRef,
+    va_ref: KernelRef,
+    xb_ref: KernelRef,
+    mb_ref: KernelRef,
+    vb_ref: KernelRef,
+    ra_ref: KernelRef,
+    rb_ref: KernelRef,
+    lw_ref: KernelRef,
+    sa_ref: KernelRef,
+    sb_ref: KernelRef,
+    g_ref: KernelRef,
+    fa_bar_ref: KernelRef,
+    fb_bar_ref: KernelRef,
+    xa_bar_ref: KernelRef,
+    ma_bar_ref: KernelRef,
+    xb_bar_ref: KernelRef,
+    mb_bar_ref: KernelRef,
+    sa_bar_ref: KernelRef,
+    sb_bar_ref: KernelRef,
+    lw_bar_ref: KernelRef,
+    scalar_bar_ref: KernelRef,
+    *,
+    num_levels: int,
+    levels_width: int,
+    exclude_diagonal: bool,
+    emit_b: bool,
+    softening_kernel: str = "plummer",
+    softening_combine: str = "max",
+) -> None:
+    if num_levels > 0:
+        lw_vals = lw_ref[...]
+        level_hits = _pair_level_hits(ra_ref[0], rb_ref[0], num_levels)
+        weight = jnp.sum(
+            level_hits.astype(lw_vals.dtype) * lw_vals[:, None, None], axis=0
+        )
+    else:
+        level_hits = None
+        weight = None
+    zero = jnp.zeros_like(ma_ref[0])
+    fb_bar_xyz = (
+        (fb_bar_ref[0, :, 0], fb_bar_ref[0, :, 1], fb_bar_ref[0, :, 2])
+        if emit_b
+        else (zero, zero, zero)
+    )
+    xa_bar, ma_bar, xb_bar, mb_bar, lw_bar, sa_bar, sb_bar, g_bar = (
+        _block_vjp_tiles_per_particle(
+            (xa_ref[0, :, 0], xa_ref[0, :, 1], xa_ref[0, :, 2]),
+            ma_ref[0],
+            va_ref[0],
+            (xb_ref[0, :, 0], xb_ref[0, :, 1], xb_ref[0, :, 2]),
+            mb_ref[0],
+            vb_ref[0],
+            weight,
+            (sa_ref[0, :, 0], sa_ref[0, :, 1]),
+            (sb_ref[0, :, 0], sb_ref[0, :, 1]),
+            g_ref[0],
+            (fa_bar_ref[0, :, 0], fa_bar_ref[0, :, 1], fa_bar_ref[0, :, 2]),
+            fb_bar_xyz,
+            exclude_diagonal=exclude_diagonal,
+            level_hits=level_hits,
+            softening_kernel=softening_kernel,
+            softening_combine=softening_combine,
+        )
+    )
+    xa_bar_ref[0, :, 0] = xa_bar[0]
+    xa_bar_ref[0, :, 1] = xa_bar[1]
+    xa_bar_ref[0, :, 2] = xa_bar[2]
+    xa_bar_ref[0, :, 3] = zero
+    ma_bar_ref[0] = ma_bar
+    xb_bar_ref[0, :, 0] = xb_bar[0]
+    xb_bar_ref[0, :, 1] = xb_bar[1]
+    xb_bar_ref[0, :, 2] = xb_bar[2]
+    xb_bar_ref[0, :, 3] = zero
+    mb_bar_ref[0] = mb_bar
+    sa_bar_ref[0] = sa_bar
+    sb_bar_ref[0] = sb_bar
+
+    zero_l = jnp.zeros((levels_width,), dtype=ma_ref.dtype)
+    if lw_bar is not None:
+        if levels_width == num_levels:
+            lw_bar_ref[0] = lw_bar
+        else:
+            lw_bar_ref[0] = zero_l
+            lw_bar_ref[0, :num_levels] = lw_bar
+    else:
+        lw_bar_ref[0] = zero_l
+    scalar_bar_ref[0, 0] = g_bar
+    scalar_bar_ref[0, 1] = jnp.zeros((), dtype=ma_ref.dtype)
+    scalar_bar_ref[0, 2] = jnp.zeros((), dtype=ma_ref.dtype)
+    scalar_bar_ref[0, 3] = jnp.zeros((), dtype=ma_ref.dtype)
+
+
+def mutual_leafpair_block_per_particle_pallas(
+    xa: Float[Array, "pairs w 3"],
+    ma: Float[Array, "pairs w"],
+    va_f: Float[Array, "pairs w"],
+    xb: Float[Array, "pairs w 3"],
+    mb: Float[Array, "pairs w"],
+    vb_f: Float[Array, "pairs w"],
+    rung_a_f: Optional[Float[Array, "pairs w"]],
+    rung_b_f: Optional[Float[Array, "pairs w"]],
+    level_weights: Optional[Float[Array, "levels"]],
+    softening_sq_a: Float[Array, "pairs w"],
+    softening_sq_b: Float[Array, "pairs w"],
+    g_value: Array,
+    *,
+    exclude_diagonal: bool = False,
+    emit_b: bool = True,
+    interpret: bool = False,
+    backend: str = "triton",
+    softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
+) -> tuple[Array, Array]:
+    """Per-particle softening twin of :func:`mutual_leafpair_block_pallas`."""
+    pairs, slots = int(ma.shape[0]), int(ma.shape[1])
+    dtype = jnp.asarray(xa).dtype
+    if pairs == 0:
+        empty = jnp.zeros((pairs, slots, 3), dtype=dtype)
+        return empty, empty
+
+    width = _next_pow2(slots)
+    pad = width - slots
+    num_levels = 0 if level_weights is None else int(level_weights.shape[0])
+    lw = (
+        jnp.ones((1,), dtype=dtype)
+        if level_weights is None
+        else jnp.asarray(level_weights, dtype=dtype)
+    )
+    xa_p, ma_p, va_p, ra_p = _pad_inputs(xa, ma, va_f, rung_a_f, width, dtype)
+    xb_p, mb_p, vb_p, rb_p = _pad_inputs(xb, mb, vb_f, rung_b_f, width, dtype)
+    kernel_name = resolve_softening_kernel(softening_kernel)
+    combine_rule = resolve_softening_combine(softening_combine)
+    sa_sp = per_particle_softening_params_from_sq(
+        kernel_name, softening_sq_a, combine=combine_rule, dtype=dtype
+    )
+    sb_sp = per_particle_softening_params_from_sq(
+        kernel_name, softening_sq_b, combine=combine_rule, dtype=dtype
+    )
+    if pad:
+        sa_sp = jnp.pad(sa_sp, ((0, 0), (0, pad), (0, 0)))
+        sb_sp = jnp.pad(sb_sp, ((0, 0), (0, pad), (0, 0)))
+    gval = jnp.asarray(g_value, dtype=dtype).reshape((1,))
+
+    kernel = functools.partial(
+        _mutual_leafpair_per_particle_kernel,
+        num_levels=num_levels,
+        exclude_diagonal=bool(exclude_diagonal),
+        emit_b=bool(emit_b),
+        softening_kernel=kernel_name,
+        softening_combine=combine_rule,
+    )
+
+    def bs_vec(cols: int) -> "pl.BlockSpec":
+        return pl.BlockSpec((1, cols), lambda i: (i, 0))
+
+    def bs_mat() -> "pl.BlockSpec":
+        return pl.BlockSpec((1, width, _VEC_WIDTH), lambda i: (i, 0, 0))
+
+    def bs_sp() -> "pl.BlockSpec":
+        return pl.BlockSpec((1, width, 2), lambda i: (i, 0, 0))
+
+    def bs_full(arr: Array) -> "pl.BlockSpec":
+        shape = tuple(arr.shape)
+        return pl.BlockSpec(shape, (lambda *_: (0,) * len(shape)))
+
+    f_a, f_b = pl.pallas_call(
+        kernel,
+        grid=(pairs,),
+        in_specs=[
+            bs_mat(),
+            bs_vec(width),
+            bs_vec(width),
+            bs_mat(),
+            bs_vec(width),
+            bs_vec(width),
+            bs_vec(width),
+            bs_vec(width),
+            bs_full(lw),
+            bs_sp(),
+            bs_sp(),
+            bs_full(gval),
+        ],
+        out_specs=[bs_mat(), bs_mat()],
+        out_shape=[
+            jax.ShapeDtypeStruct((pairs, width, _VEC_WIDTH), dtype),
+            jax.ShapeDtypeStruct((pairs, width, _VEC_WIDTH), dtype),
+        ],
+        interpret=bool(interpret),
+        **pallas_backend_kwargs(backend, interpret),
+        name=f"mutual_leafpair_pps_s{width}_{kernel_name}_{combine_rule}",
+    )(xa_p, ma_p, va_p, xb_p, mb_p, vb_p, ra_p, rb_p, lw, sa_sp, sb_sp, gval)
+    return f_a[:, :slots, :3], f_b[:, :slots, :3]
+
+
+def mutual_leafpair_block_per_particle_vjp_pallas(
+    xa: Float[Array, "pairs w 3"],
+    ma: Float[Array, "pairs w"],
+    va_f: Float[Array, "pairs w"],
+    xb: Float[Array, "pairs w 3"],
+    mb: Float[Array, "pairs w"],
+    vb_f: Float[Array, "pairs w"],
+    rung_a_f: Optional[Float[Array, "pairs w"]],
+    rung_b_f: Optional[Float[Array, "pairs w"]],
+    level_weights: Optional[Float[Array, "levels"]],
+    softening_sq_a: Float[Array, "pairs w"],
+    softening_sq_b: Float[Array, "pairs w"],
+    g_value: Array,
+    fa_bar: Float[Array, "pairs w 3"],
+    fb_bar: Float[Array, "pairs w 3"],
+    *,
+    exclude_diagonal: bool = False,
+    emit_b: bool = True,
+    interpret: bool = False,
+    backend: str = "triton",
+    softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
+) -> tuple[Array, Array, Array, Array, Optional[Array], Array, Array, Array]:
+    """Per-particle softening analytic reverse twin of :func:`mutual_leafpair_block_vjp_pallas`."""
+    pairs, slots = int(ma.shape[0]), int(ma.shape[1])
+    dtype = jnp.asarray(xa).dtype
+    num_levels = 0 if level_weights is None else int(level_weights.shape[0])
+    if pairs == 0:
+        return (
+            jnp.zeros((pairs, slots, 3), dtype=dtype),
+            jnp.zeros((pairs, slots), dtype=dtype),
+            jnp.zeros((pairs, slots, 3), dtype=dtype),
+            jnp.zeros((pairs, slots), dtype=dtype),
+            None if num_levels <= 0 else jnp.zeros((num_levels,), dtype=dtype),
+            jnp.zeros((pairs, slots), dtype=dtype),
+            jnp.zeros((pairs, slots), dtype=dtype),
+            jnp.zeros((), dtype=dtype),
+        )
+
+    width = _next_pow2(slots)
+    pad = width - slots
+    levels_width = _next_pow2(max(num_levels, 1))
+    lw = (
+        jnp.ones((1,), dtype=dtype)
+        if level_weights is None
+        else jnp.asarray(level_weights, dtype=dtype)
+    )
+    xa_p, ma_p, va_p, ra_p = _pad_inputs(xa, ma, va_f, rung_a_f, width, dtype)
+    xb_p, mb_p, vb_p, rb_p = _pad_inputs(xb, mb, vb_f, rung_b_f, width, dtype)
+    fa_bar_p = jnp.pad(fa_bar, ((0, 0), (0, pad), (0, _VEC_WIDTH - 3))).astype(dtype)
+    fb_bar_p = jnp.pad(fb_bar, ((0, 0), (0, pad), (0, _VEC_WIDTH - 3))).astype(dtype)
+    kernel_name = resolve_softening_kernel(softening_kernel)
+    combine_rule = resolve_softening_combine(softening_combine)
+    sa_sp = per_particle_softening_params_from_sq(
+        kernel_name, softening_sq_a, combine=combine_rule, dtype=dtype
+    )
+    sb_sp = per_particle_softening_params_from_sq(
+        kernel_name, softening_sq_b, combine=combine_rule, dtype=dtype
+    )
+    if pad:
+        sa_sp = jnp.pad(sa_sp, ((0, 0), (0, pad), (0, 0)))
+        sb_sp = jnp.pad(sb_sp, ((0, 0), (0, pad), (0, 0)))
+    gval = jnp.asarray(g_value, dtype=dtype).reshape((1,))
+
+    kernel = functools.partial(
+        _mutual_leafpair_per_particle_vjp_kernel,
+        num_levels=num_levels,
+        levels_width=levels_width,
+        exclude_diagonal=bool(exclude_diagonal),
+        emit_b=bool(emit_b),
+        softening_kernel=kernel_name,
+        softening_combine=combine_rule,
+    )
+
+    def bs_vec(cols: int) -> "pl.BlockSpec":
+        return pl.BlockSpec((1, cols), lambda i: (i, 0))
+
+    def bs_mat() -> "pl.BlockSpec":
+        return pl.BlockSpec((1, width, _VEC_WIDTH), lambda i: (i, 0, 0))
+
+    def bs_sp() -> "pl.BlockSpec":
+        return pl.BlockSpec((1, width, 2), lambda i: (i, 0, 0))
+
+    def bs_full(arr: Array) -> "pl.BlockSpec":
+        shape = tuple(arr.shape)
+        return pl.BlockSpec(shape, (lambda *_: (0,) * len(shape)))
+
+    (
+        xa_bar,
+        ma_bar,
+        xb_bar,
+        mb_bar,
+        sa_bar,
+        sb_bar,
+        lw_bar_rows,
+        scalar_rows,
+    ) = pl.pallas_call(
+        kernel,
+        grid=(pairs,),
+        in_specs=[
+            bs_mat(),
+            bs_vec(width),
+            bs_vec(width),
+            bs_mat(),
+            bs_vec(width),
+            bs_vec(width),
+            bs_vec(width),
+            bs_vec(width),
+            bs_full(lw),
+            bs_sp(),
+            bs_sp(),
+            bs_full(gval),
+            bs_mat(),
+            bs_mat(),
+        ],
+        out_specs=[
+            bs_mat(),
+            bs_vec(width),
+            bs_mat(),
+            bs_vec(width),
+            bs_vec(width),
+            bs_vec(width),
+            bs_vec(levels_width),
+            bs_vec(_VEC_WIDTH),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((pairs, width, _VEC_WIDTH), dtype),
+            jax.ShapeDtypeStruct((pairs, width), dtype),
+            jax.ShapeDtypeStruct((pairs, width, _VEC_WIDTH), dtype),
+            jax.ShapeDtypeStruct((pairs, width), dtype),
+            jax.ShapeDtypeStruct((pairs, width), dtype),
+            jax.ShapeDtypeStruct((pairs, width), dtype),
+            jax.ShapeDtypeStruct((pairs, levels_width), dtype),
+            jax.ShapeDtypeStruct((pairs, _VEC_WIDTH), dtype),
+        ],
+        interpret=bool(interpret),
+        **pallas_backend_kwargs(backend, interpret),
+        name=f"mutual_leafpair_pps_vjp_s{width}_{kernel_name}_{combine_rule}",
+    )(
+        xa_p,
+        ma_p,
+        va_p,
+        xb_p,
+        mb_p,
+        vb_p,
+        ra_p,
+        rb_p,
+        lw,
+        sa_sp,
+        sb_sp,
+        gval,
+        fa_bar_p,
+        fb_bar_p,
+    )
+    lw_bar = None if num_levels <= 0 else jnp.sum(lw_bar_rows[:, :num_levels], axis=0)
+    g_bar = jnp.sum(scalar_rows[:, 0], axis=0)
+    return (
+        xa_bar[:, :slots, :3],
+        ma_bar[:, :slots],
+        xb_bar[:, :slots, :3],
+        mb_bar[:, :slots],
+        lw_bar,
+        sa_bar[:, :slots],
+        sb_bar[:, :slots],
+        g_bar,
+    )
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(12, 13, 14, 15, 16, 17))
+def mutual_leafpair_block_per_particle_cvjp(
+    xa: Float[Array, "pairs w 3"],
+    ma: Float[Array, "pairs w"],
+    va_f: Float[Array, "pairs w"],
+    xb: Float[Array, "pairs w 3"],
+    mb: Float[Array, "pairs w"],
+    vb_f: Float[Array, "pairs w"],
+    rung_a_f: Float[Array, "pairs w"],
+    rung_b_f: Float[Array, "pairs w"],
+    level_weights: Float[Array, "levels"],
+    softening_sq_a: Float[Array, "pairs w"],
+    softening_sq_b: Float[Array, "pairs w"],
+    g_value: Array,
+    num_levels: int,
+    exclude_diagonal: bool,
+    emit_b: bool,
+    interpret: bool,
+    softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
+) -> tuple[Array, Array]:
+    """Differentiable per-particle softening mutual leaf-pair block."""
+    return mutual_leafpair_block_per_particle_pallas(
+        xa,
+        ma,
+        va_f,
+        xb,
+        mb,
+        vb_f,
+        rung_a_f,
+        rung_b_f,
+        None if int(num_levels) <= 0 else level_weights,
+        softening_sq_a,
+        softening_sq_b,
+        g_value,
+        exclude_diagonal=bool(exclude_diagonal),
+        emit_b=bool(emit_b),
+        interpret=bool(interpret),
+        softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
+    )
+
+
+def _mutual_leafpair_block_per_particle_cvjp_fwd(
+    xa: Array,
+    ma: Array,
+    va_f: Array,
+    xb: Array,
+    mb: Array,
+    vb_f: Array,
+    rung_a_f: Array,
+    rung_b_f: Array,
+    level_weights: Array,
+    softening_sq_a: Array,
+    softening_sq_b: Array,
+    g_value: Array,
+    num_levels: int,
+    exclude_diagonal: bool,
+    emit_b: bool,
+    interpret: bool,
+    softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
+) -> tuple[tuple[Array, Array], tuple[Array, ...]]:
+    out = mutual_leafpair_block_per_particle_pallas(
+        xa,
+        ma,
+        va_f,
+        xb,
+        mb,
+        vb_f,
+        rung_a_f,
+        rung_b_f,
+        None if int(num_levels) <= 0 else level_weights,
+        softening_sq_a,
+        softening_sq_b,
+        g_value,
+        exclude_diagonal=bool(exclude_diagonal),
+        emit_b=bool(emit_b),
+        interpret=bool(interpret),
+        softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
+    )
+    return out, (
+        xa,
+        ma,
+        va_f,
+        xb,
+        mb,
+        vb_f,
+        rung_a_f,
+        rung_b_f,
+        level_weights,
+        softening_sq_a,
+        softening_sq_b,
+        g_value,
+    )
+
+
+def _mutual_leafpair_block_per_particle_cvjp_bwd(
+    num_levels: int,
+    exclude_diagonal: bool,
+    emit_b: bool,
+    interpret: bool,
+    softening_kernel: Optional[str],
+    softening_combine: Optional[str],
+    residual: tuple[Array, ...],
+    cotangent: tuple[Array, Array],
+) -> tuple[Array, ...]:
+    (
+        xa,
+        ma,
+        va_f,
+        xb,
+        mb,
+        vb_f,
+        rung_a_f,
+        rung_b_f,
+        level_weights,
+        softening_sq_a,
+        softening_sq_b,
+        g_value,
+    ) = residual
+    fa_bar, fb_bar = cotangent
+    xa_bar, ma_bar, xb_bar, mb_bar, lw_bar, sa_bar, sb_bar, g_bar = (
+        mutual_leafpair_block_per_particle_vjp_pallas(
+            xa,
+            ma,
+            va_f,
+            xb,
+            mb,
+            vb_f,
+            rung_a_f,
+            rung_b_f,
+            None if int(num_levels) <= 0 else level_weights,
+            softening_sq_a,
+            softening_sq_b,
+            g_value,
+            fa_bar,
+            fb_bar,
+            exclude_diagonal=bool(exclude_diagonal),
+            emit_b=bool(emit_b),
+            interpret=bool(interpret),
+            softening_kernel=softening_kernel,
+            softening_combine=softening_combine,
+        )
+    )
+    return (
+        xa_bar,
+        ma_bar,
+        jnp.zeros_like(va_f),
+        xb_bar,
+        mb_bar,
+        jnp.zeros_like(vb_f),
+        jnp.zeros_like(rung_a_f),
+        jnp.zeros_like(rung_b_f),
+        (
+            jnp.zeros_like(level_weights)
+            if lw_bar is None
+            else jnp.asarray(lw_bar, dtype=level_weights.dtype).reshape(
+                level_weights.shape
+            )
+        ),
+        sa_bar.astype(softening_sq_a.dtype),
+        sb_bar.astype(softening_sq_b.dtype),
+        jnp.asarray(g_bar, dtype=jnp.asarray(g_value).dtype).reshape(
+            jnp.shape(g_value)
+        ),
+    )
+
+
+mutual_leafpair_block_per_particle_cvjp.defvjp(
+    _mutual_leafpair_block_per_particle_cvjp_fwd,
+    _mutual_leafpair_block_per_particle_cvjp_bwd,
 )

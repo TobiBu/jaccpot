@@ -698,6 +698,14 @@ class DerivativesMixin(_EngineBase):
                 else state.nearfield_interop
             ),
         )
+        if (
+            getattr(self, "has_per_particle_softening", False)
+            or getattr(state, "softening_sorted", None) is not None
+        ):
+            raise NotImplementedError(
+                "Higher-order time derivatives (jerk/snap/crackle) do not yet "
+                "support per-particle softening."
+            )
         _, _, near_jerk_sorted, _, _ = _compute_targeted_nearfield(
             positions_sorted=state.positions_sorted,
             masses_sorted=state.masses_sorted,
@@ -791,6 +799,14 @@ class DerivativesMixin(_EngineBase):
                 else state.nearfield_interop
             ),
         )
+        if (
+            getattr(self, "has_per_particle_softening", False)
+            or getattr(state, "softening_sorted", None) is not None
+        ):
+            raise NotImplementedError(
+                "Higher-order time derivatives (jerk/snap/crackle) do not yet "
+                "support per-particle softening."
+            )
         _, _, near_jerk_sorted, near_snap_sorted, near_crackle_sorted = (
             _compute_targeted_nearfield(
                 positions_sorted=state.positions_sorted,

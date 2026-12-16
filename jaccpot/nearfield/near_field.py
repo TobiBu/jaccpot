@@ -27,7 +27,10 @@ from jaccpot._env import env_choice, env_flag, env_flag_optional, env_int
 # Removing them keeps every import in the package working and breaks callers at
 # attribute-access time instead, which is how F16 was originally mis-measured. Do
 # not let a pyflakes sweep take them.
+from jaccpot.softening import is_per_particle_softening
+
 from ._kernels import (
+    _bucketed_chunk_pair_accels_per_particle_remat,
     _bucketed_chunk_pair_accels_remat,
     _pair_contributions,
     _pair_contributions_batched,
@@ -229,6 +232,7 @@ def collect_radix_fast_lane_counters(
     static_argnums=(12,),
     static_argnames=(
         "softening_kernel",
+        "softening_combine",
         "return_potential",
         "collect_neighbor_pairs",
         "nearfield_mode",
@@ -254,6 +258,7 @@ def _compute_leaf_p2p_impl(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     return_potential: bool,
     collect_neighbor_pairs: bool,
     nearfield_mode: str,
@@ -364,6 +369,7 @@ def _compute_leaf_p2p_impl(
         G=G,
         softening_sq=softening_sq,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
         return_potential=return_potential,
         collect_neighbor_pairs=collect_neighbor_pairs,
         nearfield_mode=nearfield_mode,
@@ -376,6 +382,7 @@ def _compute_leaf_p2p_impl(
     jax.jit,
     static_argnames=(
         "softening_kernel",
+        "softening_combine",
         "return_potential",
         "collect_neighbor_pairs",
         "nearfield_mode",
@@ -402,6 +409,7 @@ def _compute_leaf_p2p_from_prepared_leaf_data_impl(
     G: Union[float, Array],
     softening_sq: Array,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     return_potential: bool,
     collect_neighbor_pairs: bool,
     nearfield_mode: str,
@@ -494,6 +502,11 @@ def _compute_leaf_p2p_from_prepared_leaf_data_impl(
     dtype = positions.dtype
     g_const = jnp.asarray(G, dtype=dtype)
     soft_sq = softening_sq
+    per_particle = int(jnp.ndim(soft_sq)) == 1
+    leaf_soft_sq = (
+        jnp.where(leaf_mask, soft_sq[leaf_particle_idx], 0.0) if per_particle else None
+    )
+    soft_sq_scalar = jnp.zeros((), dtype=dtype) if per_particle else soft_sq
     max_leaf_size = int(leaf_particle_idx.shape[1])
 
     accelerations = jnp.zeros_like(positions)
@@ -506,8 +519,10 @@ def _compute_leaf_p2p_from_prepared_leaf_data_impl(
         leaf_positions,
         leaf_masses,
         leaf_mask,
-        softening_sq=soft_sq,
+        softening_sq=soft_sq_scalar,
         softening_kernel=softening_kernel,
+        leaf_softening_sq=leaf_soft_sq,
+        softening_combine=softening_combine,
         G=g_const,
         compute_potential=return_potential,
     )
@@ -569,8 +584,19 @@ def _compute_leaf_p2p_from_prepared_leaf_data_impl(
                                 src_pos,
                                 src_mass,
                                 src_mask,
-                                softening_sq=soft_sq,
+                                softening_sq=soft_sq_scalar,
                                 softening_kernel=softening_kernel,
+                                target_softening_sq=(
+                                    leaf_soft_sq[tgt_leaf_local]
+                                    if per_particle
+                                    else None
+                                ),
+                                source_softening_sq=(
+                                    leaf_soft_sq[src_leaf_local]
+                                    if per_particle
+                                    else None
+                                ),
+                                softening_combine=softening_combine,
                                 G=g_const,
                                 compute_potential=True,
                             )
@@ -641,8 +667,19 @@ def _compute_leaf_p2p_from_prepared_leaf_data_impl(
                                 src_pos,
                                 src_mass,
                                 src_mask,
-                                softening_sq=soft_sq,
+                                softening_sq=soft_sq_scalar,
                                 softening_kernel=softening_kernel,
+                                target_softening_sq=(
+                                    leaf_soft_sq[tgt_leaf_local]
+                                    if per_particle
+                                    else None
+                                ),
+                                source_softening_sq=(
+                                    leaf_soft_sq[src_leaf_local]
+                                    if per_particle
+                                    else None
+                                ),
+                                softening_combine=softening_combine,
                                 G=g_const,
                                 compute_potential=True,
                             )
@@ -694,17 +731,33 @@ def _compute_leaf_p2p_from_prepared_leaf_data_impl(
                             # Gather + pair evaluation, rematerialized: the
                             # composite is the dominant reverse-pass residual at
                             # galaxy N (see ``_bucketed_chunk_pair_accels``).
-                            pair_acc, tgt_mask = _bucketed_chunk_pair_accels_remat(
-                                leaf_positions,
-                                leaf_masses,
-                                leaf_mask,
-                                tgt_leaf_local,
-                                src_leaf_local,
-                                valid_edge,
-                                soft_sq,
-                                g_const,
-                                softening_kernel,
-                            )
+                            if per_particle:
+                                pair_acc, tgt_mask = (
+                                    _bucketed_chunk_pair_accels_per_particle_remat(
+                                        leaf_positions,
+                                        leaf_masses,
+                                        leaf_mask,
+                                        leaf_soft_sq,
+                                        tgt_leaf_local,
+                                        src_leaf_local,
+                                        valid_edge,
+                                        g_const,
+                                        softening_kernel,
+                                        softening_combine,
+                                    )
+                                )
+                            else:
+                                pair_acc, tgt_mask = _bucketed_chunk_pair_accels_remat(
+                                    leaf_positions,
+                                    leaf_masses,
+                                    leaf_mask,
+                                    tgt_leaf_local,
+                                    src_leaf_local,
+                                    valid_edge,
+                                    soft_sq,
+                                    g_const,
+                                    softening_kernel,
+                                )
                             return _scatter_vectors_with_schedule(
                                 acc_in,
                                 pair_acc,
@@ -752,17 +805,33 @@ def _compute_leaf_p2p_from_prepared_leaf_data_impl(
                             # Gather + pair evaluation, rematerialized: the
                             # composite is the dominant reverse-pass residual at
                             # galaxy N (see ``_bucketed_chunk_pair_accels``).
-                            pair_acc, tgt_mask = _bucketed_chunk_pair_accels_remat(
-                                leaf_positions,
-                                leaf_masses,
-                                leaf_mask,
-                                tgt_leaf_local,
-                                src_leaf_local,
-                                valid_edge,
-                                soft_sq,
-                                g_const,
-                                softening_kernel,
-                            )
+                            if per_particle:
+                                pair_acc, tgt_mask = (
+                                    _bucketed_chunk_pair_accels_per_particle_remat(
+                                        leaf_positions,
+                                        leaf_masses,
+                                        leaf_mask,
+                                        leaf_soft_sq,
+                                        tgt_leaf_local,
+                                        src_leaf_local,
+                                        valid_edge,
+                                        g_const,
+                                        softening_kernel,
+                                        softening_combine,
+                                    )
+                                )
+                            else:
+                                pair_acc, tgt_mask = _bucketed_chunk_pair_accels_remat(
+                                    leaf_positions,
+                                    leaf_masses,
+                                    leaf_mask,
+                                    tgt_leaf_local,
+                                    src_leaf_local,
+                                    valid_edge,
+                                    soft_sq,
+                                    g_const,
+                                    softening_kernel,
+                                )
                             return _scatter_contributions(
                                 acc_in,
                                 tgt_ids,
@@ -809,8 +878,15 @@ def _compute_leaf_p2p_from_prepared_leaf_data_impl(
                         source_pos,
                         source_mass,
                         source_mask,
-                        softening_sq=soft_sq,
+                        softening_sq=soft_sq_scalar,
                         softening_kernel=softening_kernel,
+                        target_softening_sq=(
+                            leaf_soft_sq[tgt] if per_particle else None
+                        ),
+                        source_softening_sq=(
+                            leaf_soft_sq[src] if per_particle else None
+                        ),
+                        softening_combine=softening_combine,
                         G=g_const,
                         compute_potential=True,
                     )
@@ -862,8 +938,15 @@ def _compute_leaf_p2p_from_prepared_leaf_data_impl(
                         source_pos,
                         source_mass,
                         source_mask,
-                        softening_sq=soft_sq,
+                        softening_sq=soft_sq_scalar,
                         softening_kernel=softening_kernel,
+                        target_softening_sq=(
+                            leaf_soft_sq[tgt] if per_particle else None
+                        ),
+                        source_softening_sq=(
+                            leaf_soft_sq[src] if per_particle else None
+                        ),
+                        softening_combine=softening_combine,
                         G=g_const,
                         compute_potential=False,
                     )
@@ -939,8 +1022,9 @@ def compute_leaf_p2p_accelerations(
     masses_sorted: Float[Array, "n"],
     *,
     G: Union[float, Array] = 1.0,
-    softening: float = 0.0,
+    softening: Union[float, Float[Array, ""], Float[Array, "n"]] = 0.0,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     max_leaf_size: Optional[int] = None,
     return_potential: bool = False,
     collect_neighbor_pairs: bool = False,
@@ -1184,7 +1268,10 @@ def compute_leaf_p2p_accelerations(
                     "max_leaf_size must be provided when tracing or JIT-compiling"
                 ) from exc
 
-    softening_sq = jnp.asarray(float(softening) ** 2, dtype=positions.dtype)
+    if is_per_particle_softening(softening):
+        softening_sq = jnp.asarray(softening, dtype=positions.dtype) ** 2
+    else:
+        softening_sq = jnp.asarray(float(softening) ** 2, dtype=positions.dtype)
 
     use_precomputed_scatter = (
         precomputed_chunk_sort_indices is not None
@@ -1264,6 +1351,7 @@ def compute_leaf_p2p_accelerations(
             G=G,
             softening_sq=softening_sq,
             softening_kernel=softening_kernel,
+            softening_combine=softening_combine,
             return_potential=return_potential,
             collect_neighbor_pairs=collect_neighbor_pairs,
             nearfield_mode=nearfield_mode,
@@ -1299,6 +1387,7 @@ def compute_leaf_p2p_accelerations(
         G=G,
         softening_sq=softening_sq,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
         return_potential=return_potential,
         collect_neighbor_pairs=collect_neighbor_pairs,
         nearfield_mode=nearfield_mode,
@@ -1315,8 +1404,9 @@ def compute_leaf_p2p_accelerations_large_n_accel_only(
     masses_sorted: Float[Array, "n"],
     *,
     G: Union[float, Array] = 1.0,
-    softening: float = 0.0,
+    softening: Union[float, Float[Array, ""], Float[Array, "n"]] = 0.0,
     softening_kernel: Optional[str] = None,
+    softening_combine: Optional[str] = None,
     edge_chunk_size: int = 256,
     precomputed_target_leaf_ids: Optional[Int[Array, "pairs"]] = None,
     precomputed_source_leaf_ids: Optional[Int[Array, "pairs"]] = None,
@@ -1497,7 +1587,10 @@ def compute_leaf_p2p_accelerations_large_n_accel_only(
         masses,
     )
 
-    softening_sq = jnp.asarray(float(softening) ** 2, dtype=positions.dtype)
+    if is_per_particle_softening(softening):
+        softening_sq = jnp.asarray(softening, dtype=positions.dtype) ** 2
+    else:
+        softening_sq = jnp.asarray(float(softening) ** 2, dtype=positions.dtype)
     delayed_scatter_chunks_per_superchunk = int(
         1
         if delayed_scatter_chunks_per_superchunk is None
@@ -1560,6 +1653,7 @@ def compute_leaf_p2p_accelerations_large_n_accel_only(
             G=G,
             softening_sq=softening_sq,
             softening_kernel=softening_kernel,
+            softening_combine=softening_combine,
         )
         pair_acc = (
             _compute_leaf_p2p_prepared_large_n_pairs_target_blocks_prepacked_impl(
@@ -1576,6 +1670,7 @@ def compute_leaf_p2p_accelerations_large_n_accel_only(
                 G=G,
                 softening_sq=softening_sq,
                 softening_kernel=softening_kernel,
+                softening_combine=softening_combine,
                 target_leaf_batch_size=target_leaf_batch_size,
                 target_block_tile_size=target_block_tile_size,
                 target_block_tile_scan_unroll=target_block_tile_scan_unroll,
@@ -1607,6 +1702,7 @@ def compute_leaf_p2p_accelerations_large_n_accel_only(
                 G=G,
                 softening_sq=softening_sq,
                 softening_kernel=softening_kernel,
+                softening_combine=softening_combine,
                 target_leaf_batch_size=target_leaf_batch_size,
                 target_block_tile_size=target_block_tile_size,
                 target_block_tile_scan_unroll=target_block_tile_scan_unroll,
@@ -1629,6 +1725,7 @@ def compute_leaf_p2p_accelerations_large_n_accel_only(
             G=G,
             softening_sq=softening_sq,
             softening_kernel=softening_kernel,
+            softening_combine=softening_combine,
             target_leaf_batch_size=target_leaf_batch_size,
             target_block_tile_size=target_block_tile_size,
             target_block_tile_scan_unroll=target_block_tile_scan_unroll,
@@ -1647,6 +1744,7 @@ def compute_leaf_p2p_accelerations_large_n_accel_only(
         G=G,
         softening_sq=softening_sq,
         softening_kernel=softening_kernel,
+        softening_combine=softening_combine,
         edge_chunk_size=int(edge_chunk_size),
         chunks_per_superchunk=delayed_scatter_chunks_per_superchunk,
         chunk_scan_batch_size=chunk_scan_batch_size,

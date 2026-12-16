@@ -674,12 +674,14 @@ class FMMAdvancedConfig:
     softening_floor : Optional[float]
         Minimum gap of an accepted far pair, in softening lengths: the walk accepts
         nodes ``A``, ``B`` only if also ``|c_B - c_A| - r_A - r_B >=
-        softening_floor * softening``, so no far interaction acts between
+        softening_floor * max(softening)``, so no far interaction acts between
         particles closer than that. The far field is the UNSOFTENED expansion, so
-        with a compact kernel a floor at its support makes it exact. ``None``
-        (default): the kernel's support factor (``315/128`` for ``"ferrers3"``,
-        ``3`` for ``"wendland_c2"``) and ``0`` for Plummer, which is never
-        Newtonian. ``0``: no floor.
+        with a compact kernel a floor at its support makes it exact (for per-particle
+        softening, ``max(softening)`` is used conservatively across the tree walk;
+        tighter per-node ``max_softening`` bounds in ``yggdrax`` are noted as a
+        future optimization). ``None`` (default): the kernel's support factor
+        (``315/128`` for ``"ferrers3"``, ``3`` for ``"wendland_c2"``) and ``0``
+        for Plummer, which is never Newtonian. ``0``: no floor.
     """
 
     tree: TreeConfig = TreeConfig()
